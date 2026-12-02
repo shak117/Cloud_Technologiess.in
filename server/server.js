@@ -17,6 +17,7 @@ const rateLimit = require('express-rate-limit');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 5000;
+const HOST = process.env.HOST || '127.0.0.1';
 const NODE_ENV = process.env.NODE_ENV || 'development';
 app.set('trust proxy', process.env.TRUST_PROXY !== undefined ? Number(process.env.TRUST_PROXY) : 1);
 
@@ -1284,9 +1285,9 @@ process.on('unhandledRejection', (reason) => {
   process.exit(1);
 });
 
-server = app.listen(PORT, () => {
+server = app.listen(PORT, HOST, () => {
   console.log(`=======================================================`);
-  console.log(`🚀 Cloud Technologies API Server v2.0.0 on port ${PORT} [${NODE_ENV}]`);
+  console.log(`🚀 Cloud Technologies API Server v2.0.0 on http://${HOST}:${PORT} [${NODE_ENV}]`);
   console.log(`📂 Persistent Data Dir: ${DATA_DIR}`);
   console.log(`🖼️  Persistent Uploads Dir: ${UPLOADS_DIR}`);
   console.log(`🔒 Auth: Ephemeral CSPRNG sessions (${Math.round(SESSION_TTL_MS / 3600000 * 10) / 10}h TTL), zero hardcoded creds`);
