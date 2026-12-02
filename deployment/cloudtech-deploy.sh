@@ -157,12 +157,12 @@ case "$ACTION" in
     if [ -f "server/server.js" ]; then
       TMP_ARCHIVE="${SNAPSHOT_DIR}/tmp_snapshot_$$.tar.gz"
       tar -czf "$TMP_ARCHIVE" \
-        --exclude='server/node_modules' \
-        --exclude='.git' \
-        --exclude='.env*' \
-        --exclude='server/.env*' \
-        --exclude='.persistent-storage' \
-        --exclude='uploads' \
+        --exclude='./server/node_modules' \
+        --exclude='./.git' \
+        --exclude='./.env*' \
+        --exclude='./server/.env*' \
+        --exclude='./.persistent-storage' \
+        --exclude='./uploads' \
         --exclude='*.log' \
         .
       if ! tar -tzf "$TMP_ARCHIVE" >/dev/null 2>&1; then
