@@ -6,9 +6,13 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
-const BASE_URL = 'http://localhost:5000';
-const ADMIN_USER = 'cloud';
-const ADMIN_PASS = 'Cloud@2005';
+const BASE_URL = process.env.TEST_BASE_URL || 'http://127.0.0.1:5000';
+const ADMIN_USER = process.env.TEST_ADMIN_USER || process.env.ADMIN_USER;
+const ADMIN_PASS = process.env.TEST_ADMIN_PASS || process.env.ADMIN_PASS;
+if (!ADMIN_USER || !ADMIN_PASS) {
+  console.error('❌ Set TEST_ADMIN_USER and TEST_ADMIN_PASS environment variables before running api_qa_suite.js');
+  process.exit(1);
+}
 let adminToken = '';
 
 const testResults = [];

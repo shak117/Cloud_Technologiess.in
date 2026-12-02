@@ -10,8 +10,10 @@
   const LOCAL_CACHE_KEY = 'cloudtech_portfolio_cache';
   const GALLERY_CACHE_KEY = 'cloudtech_gallery_cache';
 
-  // API Configuration
-  const API_BASE = (window.CLOUD_CONFIG && window.CLOUD_CONFIG.apiUrl) || 'http://localhost:5000';
+  // API Configuration (preserve empty string '' for same-origin production deployments)
+  const API_BASE = (window.CLOUD_CONFIG && typeof window.CLOUD_CONFIG.apiUrl === 'string')
+    ? window.CLOUD_CONFIG.apiUrl.replace(/\/$/, '')
+    : 'http://localhost:5000';
 
   // State
   let clients = [];
@@ -264,7 +266,18 @@
     });
 
     if (el.logoutBtn) {
-      el.logoutBtn.addEventListener('click', () => {
+      el.logoutBtn.addEventListener('click', async () => {
+        const token = getAuthToken();
+        if (token) {
+          try {
+            await fetch(`${API_BASE}/api/admin/logout`, {
+              method: 'POST',
+              headers: { 'Authorization': `Bearer ${token}` }
+            });
+          } catch (e) {
+            console.warn('[Admin] Logout API request failed:', e.message);
+          }
+        }
         clearAuth();
         showLoginOverlay();
         showToast('Signed out of Admin Console.');
@@ -306,7 +319,7 @@
   }
 
   function getAuthToken() {
-    return sessionStorage.getItem(TOKEN_KEY) || 'authenticated_session_token';
+    return sessionStorage.getItem(TOKEN_KEY) || '';
   }
 
   function setAuthToken(token) {
@@ -320,7 +333,7 @@
 
   function showDashboard() {
     if (el.loginOverlay) el.loginOverlay.style.display = 'none';
-    if (el.overviewApiUrl) el.overviewApiUrl.textContent = API_BASE;
+    if (el.overviewApiUrl) el.overviewApiUrl.textContent = API_BASE || window.location.origin;
   }
 
   function showLoginOverlay() {

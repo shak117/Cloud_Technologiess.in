@@ -1,164 +1,467 @@
 // Cloud Technologies — Production Backend & CMS API
-// Modular REST API with persistent disk storage, authentication, and image uploads.
+// Hardened REST API with persistent storage, cryptographic sessions, and concurrency locking.
+
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+
+if (process.env.SKIP_DOTENV !== '1') {
+  require('dotenv').config({ path: process.env.ENV_FILE || path.join(__dirname, '.env') });
+}
 
 const express = require('express');
 const cors = require('cors');
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
 const multer = require('multer');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
 
 const app = express();
-const PORT = process.env.PORT || 5000;
+const PORT = Number(process.env.PORT) || 5000;
+const NODE_ENV = process.env.NODE_ENV || 'development';
+app.set('trust proxy', process.env.TRUST_PROXY !== undefined ? Number(process.env.TRUST_PROXY) : 1);
 
-// Security & Credentials
-const ADMIN_USER = process.env.ADMIN_USER || 'cloud';
-const ADMIN_PASS = process.env.ADMIN_PASS || 'Cloud@2005';
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN || 'cloudtech_auth_token_secret_2026';
+// =========================================================
+// ENVIRONMENT CONFIGURATION & FAIL-FAST VALIDATION
+// No hardcoded credentials or bypass secrets anywhere in code.
+// =========================================================
+const ADMIN_USER = (process.env.ADMIN_USER || '').trim();
+const ADMIN_PASS = process.env.ADMIN_PASS || '';
+const ADMIN_PASS_HASH = (process.env.ADMIN_PASS_HASH || '').trim(); // optional sha256 hex digest
 
-// Paths
-const DATA_DIR = path.join(__dirname, 'data');
-const UPLOADS_DIR = path.join(__dirname, 'uploads');
+if (!ADMIN_USER || (!ADMIN_PASS && !ADMIN_PASS_HASH)) {
+  console.error('[FATAL] Missing required admin credentials (ADMIN_USER and ADMIN_PASS or ADMIN_PASS_HASH). Refusing unsafe startup.');
+  process.exit(1);
+}
+
+// =========================================================
+// PERSISTENT STORAGE ARCHITECTURE (Outside release/Git tree)
+// Baseline seed data in server/data and server/uploads is copied
+// only if missing in persistent target directories.
+// =========================================================
+const ROOT_DIR = path.join(__dirname, '..');
+const SEED_DATA_DIR = path.join(__dirname, 'data');
+const SEED_UPLOADS_DIR = path.join(__dirname, 'uploads');
+
+const STORAGE_ROOT = process.env.STORAGE_DIR
+  ? path.resolve(process.env.STORAGE_DIR)
+  : path.join(ROOT_DIR, '.persistent-storage');
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.join(STORAGE_ROOT, 'data');
+const UPLOADS_DIR = process.env.UPLOADS_DIR
+  ? path.resolve(process.env.UPLOADS_DIR)
+  : path.join(STORAGE_ROOT, 'uploads');
+const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
+
 const PORTFOLIO_FILE = path.join(DATA_DIR, 'portfolio.json');
 const GALLERY_FILE = path.join(DATA_DIR, 'gallery.json');
 const ENQUIRIES_FILE = path.join(DATA_DIR, 'enquiries.json');
-const ROOT_DIR = path.join(__dirname, '..');
 
-// Ensure directories exist
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-if (!fs.existsSync(UPLOADS_DIR)) {
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+/** Seed persistent storage from baseline files on first run without overwriting existing customer records. */
+function bootstrapPersistentStorage() {
+  [DATA_DIR, BACKUPS_DIR, UPLOADS_DIR].forEach(dir => {
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  });
+
+  ['portfolio.json', 'gallery.json', 'enquiries.json'].forEach(file => {
+    const dest = path.join(DATA_DIR, file);
+    if (!fs.existsSync(dest)) {
+      const seed = path.join(SEED_DATA_DIR, file);
+      if (fs.existsSync(seed)) {
+        fs.copyFileSync(seed, dest);
+      } else {
+        fs.writeFileSync(dest, JSON.stringify([], null, 2), 'utf8');
+      }
+    }
+  });
+
+  if (fs.existsSync(SEED_UPLOADS_DIR)) {
+    for (const file of fs.readdirSync(SEED_UPLOADS_DIR)) {
+      const src = path.join(SEED_UPLOADS_DIR, file);
+      const dest = path.join(UPLOADS_DIR, file);
+      if (fs.statSync(src).isFile() && !fs.existsSync(dest)) {
+        fs.copyFileSync(src, dest);
+      }
+    }
+  }
 }
 
-// Multer Storage Configuration for persistent uploads
+bootstrapPersistentStorage();
+
+// =========================================================
+// IN-PROCESS MUTEX FOR CONCURRENT DATA MODIFICATIONS
+// =========================================================
+let writeQueue = Promise.resolve();
+
+/** Serialize read-modify-write mutations to prevent concurrent race conditions. */
+function withDataLock(fn) {
+  const run = writeQueue.then(() => fn());
+  writeQueue = run.catch(() => {});
+  return run;
+}
+
+// =========================================================
+// CRYPTOGRAPHIC AUTH & SERVER-SIDE SESSION STORE
+// =========================================================
+const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS) || (8 * 60 * 60 * 1000);
+const sessions = new Map();
+const revokedTokens = new Set();
+
+const cleanupInterval = setInterval(() => {
+  const now = Date.now();
+  for (const [token, session] of sessions.entries()) {
+    if (now > session.expiresAt) sessions.delete(token);
+  }
+  if (revokedTokens.size > 5000) revokedTokens.clear();
+}, 5 * 60 * 1000);
+cleanupInterval.unref();
+
+/** Constant-time SHA-256 comparison to prevent timing & length side-channels. */
+function safeCompare(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+/** Verify incoming admin credentials against env configuration. */
+function verifyAdminCredentials(username, password) {
+  if (typeof username !== 'string' || typeof password !== 'string') return false;
+  if (!safeCompare(username, ADMIN_USER)) return false;
+  if (ADMIN_PASS_HASH) {
+    const candidateHash = crypto.createHash('sha256').update(password, 'utf8').digest('hex');
+    return safeCompare(candidateHash, ADMIN_PASS_HASH.toLowerCase());
+  }
+  return safeCompare(password, ADMIN_PASS);
+}
+
+/** Issue a 256-bit random session token with expiry. */
+function createSession(username) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const now = Date.now();
+  sessions.set(token, { username, createdAt: now, expiresAt: now + SESSION_TTL_MS });
+  return token;
+}
+
+/** Validate token against active sessions. Returns { valid, reason, username, expiresAt }. */
+function validateSession(token) {
+  if (!token) return { valid: false, reason: 'missing' };
+  if (revokedTokens.has(token)) return { valid: false, reason: 'revoked' };
+  const session = sessions.get(token);
+  if (!session) return { valid: false, reason: 'invalid' };
+  if (Date.now() > session.expiresAt) {
+    sessions.delete(token);
+    return { valid: false, reason: 'expired' };
+  }
+  return { valid: true, username: session.username, expiresAt: session.expiresAt };
+}
+
+/** Revoke an active session server-side. */
+function destroySession(token) {
+  if (!token) return false;
+  const existed = sessions.delete(token);
+  if (existed) revokedTokens.add(token);
+  return existed;
+}
+
+/** Authentication middleware enforcing active session tokens (no hardcoded bypasses). */
+function requireAdmin(req, res, next) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.trim()) {
+    return res.status(401).json({ success: false, error: 'Unauthorized: Missing Authorization header' });
+  }
+
+  const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+  if (!token) {
+    return res.status(401).json({ success: false, error: 'Unauthorized: Empty bearer token' });
+  }
+
+  const result = validateSession(token);
+  if (!result.valid) {
+    if (result.reason === 'expired' || result.reason === 'revoked') {
+      return res.status(401).json({ success: false, error: `Unauthorized: Session ${result.reason}` });
+    }
+    return res.status(403).json({ success: false, error: 'Forbidden: Invalid admin token' });
+  }
+
+  req.adminUser = result.username;
+  req.adminToken = token;
+  req.sessionExpiresAt = result.expiresAt;
+  return next();
+}
+
+// =========================================================
+// MULTER UPLOAD CONFIGURATION
+// =========================================================
+const ALLOWED_UPLOAD_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/svg+xml']);
+const ALLOWED_UPLOAD_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.svg']);
+
 const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, UPLOADS_DIR);
-  },
+  destination: (req, file, cb) => cb(null, UPLOADS_DIR),
   filename: (req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
-    const cleanBase = path.basename(file.originalname, ext).replace(/[^a-zA-Z0-9_-]/g, '_');
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
+    const cleanBase = path.basename(file.originalname, ext).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60) || 'asset';
+    const uniqueSuffix = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     cb(null, `${cleanBase}-${uniqueSuffix}${ext}`);
   }
 });
 
 const fileFilter = (req, file, cb) => {
-  const allowedMimes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/svg+xml'];
-  if (allowedMimes.includes(file.mimetype)) {
-    cb(null, true);
-  } else {
-    cb(new Error('Invalid file type. Only PNG, JPG, JPEG, SVG and WebP images are allowed.'));
+  const ext = path.extname(file.originalname || '').toLowerCase();
+  if (ALLOWED_UPLOAD_MIMES.has(file.mimetype) && ALLOWED_UPLOAD_EXTS.has(ext)) {
+    return cb(null, true);
   }
+  return cb(new Error('Invalid file type. Only PNG, JPG, JPEG, SVG and WebP images are allowed.'));
 };
 
 const upload = multer({
   storage,
   fileFilter,
-  limits: { fileSize: 10 * 1024 * 1024 } // 10MB limit
+  limits: { fileSize: 10 * 1024 * 1024 }
 });
 
-// Middleware
-app.use(cors({
-  origin: '*',
+// =========================================================
+// SECURITY HEADERS, CORS & RATE LIMITING
+// =========================================================
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", "'unsafe-inline'"],
+      scriptSrcAttr: ["'unsafe-inline'"],
+      styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+      fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
+      imgSrc: ["'self'", 'data:', 'https:', 'http:'],
+      connectSrc: [
+        "'self'",
+        'https://cloudtechnologiess.in',
+        'https://www.cloudtechnologiess.in',
+        ...(NODE_ENV !== 'production' ? ['http://localhost:*', 'http://127.0.0.1:*'] : [])
+      ],
+      upgradeInsecureRequests: null
+    }
+  },
+  crossOriginResourcePolicy: { policy: 'cross-origin' }
+}));
+
+const defaultOrigins = [
+  'https://cloudtechnologiess.in',
+  'https://www.cloudtechnologiess.in'
+];
+
+const envOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map(o => o.trim())
+  .filter(Boolean);
+
+const allowedOrigins = new Set([...defaultOrigins, ...envOrigins]);
+const LOCALHOST_ORIGIN_REGEX = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+
+function isOriginAllowed(origin, reqHost) {
+  if (!origin) return true;
+  if (allowedOrigins.has(origin)) return true;
+  if (NODE_ENV !== 'production' && LOCALHOST_ORIGIN_REGEX.test(origin)) return true;
+  if (reqHost) {
+    try {
+      if (new URL(origin).host === reqHost) return true;
+    } catch (_) {
+      return false;
+    }
+  }
+  return false;
+}
+
+// Enforce strict CORS origin validation before route execution
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && !isOriginAllowed(origin, req.get('host'))) {
+    return res.status(403).json({ success: false, error: 'Forbidden: Origin not allowed by CORS policy' });
+  }
+  return next();
+});
+
+app.use((req, res, next) => cors({
+  origin: (origin, callback) => {
+    if (isOriginAllowed(origin, req.get('host'))) return callback(null, true);
+    return callback(null, false);
+  },
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization']
-}));
-app.use(express.json({ limit: '15mb' }));
-app.use(express.urlencoded({ extended: true, limit: '15mb' }));
+})(req, res, next));
 
-// Clean route for /gallery -> gallery.html
-app.get('/gallery', (req, res) => {
-  res.sendFile(path.join(ROOT_DIR, 'gallery.html'));
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+
+const loginLimiter = rateLimit({
+  windowMs: Number(process.env.LOGIN_RATE_WINDOW_MS) || (15 * 60 * 1000),
+  max: Number(process.env.LOGIN_RATE_MAX) || 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, error: 'Too many login attempts. Please try again later.' }
 });
 
-// Serve Uploaded Files and Static Assets
-app.use('/uploads', express.static(UPLOADS_DIR));
-app.use('/images', express.static(path.join(ROOT_DIR, 'images')));
-app.use(express.static(ROOT_DIR));
+const enquiryLimiter = rateLimit({
+  windowMs: Number(process.env.ENQUIRY_RATE_WINDOW_MS) || (15 * 60 * 1000),
+  max: Number(process.env.ENQUIRY_RATE_MAX) || 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, error: 'Too many enquiry submissions. Please try again later.' }
+});
 
-// Helper: Thread-safe reading and writing of portfolio data
-function readPortfolioData() {
+// =========================================================
+// SAFE PUBLIC ASSET SERVING (Never expose server/, tests/, .env, .git/)
+// =========================================================
+const PUBLIC_ROOT_FILES = new Set([
+  'index.html',
+  'services.html',
+  'team.html',
+  'gallery.html',
+  'digital-marketing-enquiry.html',
+  'admin.html',
+  'robots.txt',
+  'sitemap.xml'
+]);
+
+app.get('/', (req, res) => res.sendFile(path.join(ROOT_DIR, 'index.html')));
+app.get('/gallery', (req, res) => res.sendFile(path.join(ROOT_DIR, 'gallery.html')));
+app.get('/:filename', (req, res, next) => {
+  if (PUBLIC_ROOT_FILES.has(req.params.filename)) {
+    return res.sendFile(path.join(ROOT_DIR, req.params.filename));
+  }
+  return next();
+});
+
+app.use('/uploads', express.static(UPLOADS_DIR, { dotfiles: 'deny' }));
+app.use('/css', express.static(path.join(ROOT_DIR, 'css'), { dotfiles: 'deny' }));
+app.use('/js', express.static(path.join(ROOT_DIR, 'js'), { dotfiles: 'deny' }));
+app.use('/images', express.static(path.join(ROOT_DIR, 'images'), { dotfiles: 'deny' }));
+
+// =========================================================
+// ATOMIC JSON PERSISTENCE & AUTOMATIC BACKUP ROTATION
+// =========================================================
+
+/** Read JSON array from persistent storage safely. */
+function readJsonArray(filePath, label) {
   try {
-    if (!fs.existsSync(PORTFOLIO_FILE)) {
-      fs.writeFileSync(PORTFOLIO_FILE, JSON.stringify([], null, 2), 'utf8');
+    if (!fs.existsSync(filePath)) {
+      fs.writeFileSync(filePath, JSON.stringify([], null, 2), 'utf8');
       return [];
     }
-    const raw = fs.readFileSync(PORTFOLIO_FILE, 'utf8');
-    return JSON.parse(raw);
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return Array.isArray(parsed) ? parsed : [];
   } catch (err) {
-    console.error('[Portfolio] Error reading portfolio file:', err);
+    console.error(`[${label}] Error reading JSON file:`, err);
     return [];
   }
 }
 
-function writePortfolioData(data) {
+/** Create a rotated timestamped backup before overwriting a data file. */
+function backupDataFile(filePath) {
+  if (!fs.existsSync(filePath)) return;
   try {
-    const tempFile = `${PORTFOLIO_FILE}.tmp`;
-    fs.writeFileSync(tempFile, JSON.stringify(data, null, 2), 'utf8');
-    fs.renameSync(tempFile, PORTFOLIO_FILE);
-    return true;
-  } catch (err) {
-    console.error('[Portfolio] Error saving portfolio file:', err);
-    return false;
-  }
-}
+    if (!fs.existsSync(BACKUPS_DIR)) fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+    const baseName = path.basename(filePath);
+    const stamp = `${Date.now()}-${process.pid}`;
+    fs.copyFileSync(filePath, path.join(BACKUPS_DIR, `${baseName}.backup_${stamp}`));
 
-// Helper: Thread-safe reading and writing of gallery data
-function readGalleryData() {
-  try {
-    if (!fs.existsSync(GALLERY_FILE)) {
-      fs.writeFileSync(GALLERY_FILE, JSON.stringify([], null, 2), 'utf8');
-      return [];
+    // Keep at most 25 backups per dataset
+    const existing = fs.readdirSync(BACKUPS_DIR)
+      .filter(f => f.startsWith(`${baseName}.backup_`))
+      .sort();
+    while (existing.length > 25) {
+      const oldest = existing.shift();
+      fs.unlinkSync(path.join(BACKUPS_DIR, oldest));
     }
-    const raw = fs.readFileSync(GALLERY_FILE, 'utf8');
-    return JSON.parse(raw);
   } catch (err) {
-    console.error('[Gallery] Error reading gallery file:', err);
-    return [];
+    console.warn(`[Backup] Warning creating backup for ${filePath}:`, err.message);
   }
 }
 
-function writeGalleryData(data) {
+/** Atomically write JSON data via temp-file + rename after creating a backup. */
+function writeJsonAtomic(filePath, data, label) {
   try {
-    const tempFile = `${GALLERY_FILE}.tmp`;
+    backupDataFile(filePath);
+    const tempFile = `${filePath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tempFile, JSON.stringify(data, null, 2), 'utf8');
-    fs.renameSync(tempFile, GALLERY_FILE);
+    fs.renameSync(tempFile, filePath);
     return true;
   } catch (err) {
-    console.error('[Gallery] Error saving gallery file:', err);
+    console.error(`[${label}] Error writing JSON file:`, err);
     return false;
   }
 }
 
+const readPortfolioData = () => readJsonArray(PORTFOLIO_FILE, 'Portfolio');
+const writePortfolioData = (data) => writeJsonAtomic(PORTFOLIO_FILE, data, 'Portfolio');
+const readGalleryData = () => readJsonArray(GALLERY_FILE, 'Gallery');
+const writeGalleryData = (data) => writeJsonAtomic(GALLERY_FILE, data, 'Gallery');
+const readEnquiriesData = () => readJsonArray(ENQUIRIES_FILE, 'Enquiries');
+const writeEnquiriesData = (data) => writeJsonAtomic(ENQUIRIES_FILE, data, 'Enquiries');
+
 // =========================================================
-// BI-DIRECTIONAL SYNCHRONIZATION ENGINE & FALLBACK REGENERATOR
+// STATIC FALLBACK SYNC (Manual CLI only — never called at runtime)
 // =========================================================
 
-// Helper: Synchronize static fallback files (js/portfolio-data.js and js/gallery-data.js)
+/** Export current live JSON datasets to static JS fallback files. Invoked only via server/sync-fallback.js. */
 function syncStaticFallbackFiles() {
-  try {
-    const portfolio = readPortfolioData();
-    const gallery = readGalleryData();
-    const jsDir = path.join(ROOT_DIR, 'js');
-    if (!fs.existsSync(jsDir)) fs.mkdirSync(jsDir, { recursive: true });
+  const portfolio = readPortfolioData();
+  const gallery = readGalleryData();
+  const jsDir = path.join(ROOT_DIR, 'js');
+  if (!fs.existsSync(jsDir)) fs.mkdirSync(jsDir, { recursive: true });
 
-    const pFile = path.join(jsDir, 'portfolio-data.js');
-    const gFile = path.join(jsDir, 'gallery-data.js');
-
-    const pContent = `// Cloud Technologies - Bundled Portfolio Fallback Dataset\n// Automatically synchronized with backend database\n\nwindow.INITIAL_PORTFOLIO_CLIENTS = ${JSON.stringify(portfolio, null, 2)};\n`;
-    const gContent = `// Cloud Technologies - Bundled Gallery Fallback Dataset\n// Automatically synchronized with backend database\n\nwindow.INITIAL_GALLERY_ITEMS = ${JSON.stringify(gallery, null, 2)};\n`;
-
-    fs.writeFileSync(pFile, pContent, 'utf8');
-    fs.writeFileSync(gFile, gContent, 'utf8');
-  } catch (err) {
-    console.warn('[Sync] Could not write static fallback datasets:', err.message);
-  }
+  fs.writeFileSync(
+    path.join(jsDir, 'portfolio-data.js'),
+    `// Cloud Technologies - Bundled Portfolio Fallback Dataset\n// Static snapshot — run 'npm run sync-fallback' in server/ to update\n\nwindow.INITIAL_PORTFOLIO_CLIENTS = ${JSON.stringify(portfolio, null, 2)};\n`,
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(jsDir, 'gallery-data.js'),
+    `// Cloud Technologies - Bundled Gallery Fallback Dataset\n// Static snapshot — run 'npm run sync-fallback' in server/ to update\n\nwindow.INITIAL_GALLERY_ITEMS = ${JSON.stringify(gallery, null, 2)};\n`,
+    'utf8'
+  );
 }
 
-// Bi-directional matching helpers
+// =========================================================
+// INPUT VALIDATION HELPERS
+// =========================================================
+const VALID_PUBLISH_STATUSES = new Set(['published', 'draft']);
+const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,120}$/;
+
+function isValidId(id) {
+  return typeof id === 'string' && SAFE_ID_REGEX.test(id);
+}
+
+/** Allow relative safe paths (/uploads/..., images/...) or http(s) URLs; reject javascript:/data: XSS. */
+function isSafeUrl(val) {
+  if (!val) return true;
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed) return true;
+  if (/^(javascript|vbscript|data):/i.test(trimmed)) return false;
+  return /^(https?:\/\/|\/uploads\/|uploads\/|images\/)/i.test(trimmed);
+}
+
+function validateTextField(val, maxLen) {
+  if (val === undefined) return { ok: true, value: undefined };
+  if (typeof val !== 'string') return { ok: false, error: 'Invalid string value' };
+  const trimmed = val.trim();
+  if (trimmed.length > maxLen) return { ok: false, error: `Field exceeds maximum length (${maxLen})` };
+  return { ok: true, value: trimmed };
+}
+
+function validateUrlField(val, fieldName) {
+  if (val === undefined) return { ok: true, value: undefined };
+  if (typeof val !== 'string') return { ok: false, error: `${fieldName} must be a string` };
+  const trimmed = val.trim();
+  if (trimmed.length > 500 || !isSafeUrl(trimmed)) {
+    return { ok: false, error: `${fieldName} must be a valid http(s) URL or asset path` };
+  }
+  return { ok: true, value: trimmed };
+}
+
+// =========================================================
+// BI-DIRECTIONAL JSON SYNC (In-storage only; no Git writes)
+// =========================================================
 function findMatchingPortfolioClient(galleryItem, portfolioList) {
   if (!galleryItem) return null;
   if (galleryItem.client_id) {
@@ -203,14 +506,9 @@ function findMatchingGalleryItem(portfolioClient, galleryList) {
   return null;
 }
 
-// Sync from Gallery to Portfolio
 function syncGalleryToPortfolio(galleryItem) {
   if (!galleryItem) return;
-  // Ignore purely internal products like FastPOS unless assigned to a client
-  if (galleryItem.client_id === 'client-cloudtech' || galleryItem.id === 'gallery-billing-software') {
-    syncStaticFallbackFiles();
-    return;
-  }
+  if (galleryItem.client_id === 'client-cloudtech' || galleryItem.id === 'gallery-billing-software') return;
 
   const portfolio = readPortfolioData();
   const match = findMatchingPortfolioClient(galleryItem, portfolio);
@@ -219,9 +517,7 @@ function syncGalleryToPortfolio(galleryItem) {
     if (galleryItem.image_url) {
       match.cover_image_url = galleryItem.image_url;
       if (!Array.isArray(match.project_images)) match.project_images = [];
-      if (!match.project_images.includes(galleryItem.image_url)) {
-        match.project_images.unshift(galleryItem.image_url);
-      }
+      if (!match.project_images.includes(galleryItem.image_url)) match.project_images.unshift(galleryItem.image_url);
     }
     if (galleryItem.short_description) match.project_description = galleryItem.short_description;
     if (galleryItem.project_url) match.website_url = galleryItem.project_url;
@@ -230,12 +526,10 @@ function syncGalleryToPortfolio(galleryItem) {
     if (galleryItem.client_logo) match.logo_url = galleryItem.client_logo;
     match.updated_at = new Date().toISOString();
     writePortfolioData(portfolio);
-    console.log(`[Sync] Gallery -> Portfolio synced for "${match.client_name}"`);
   } else if (galleryItem.client_name && galleryItem.client_name !== 'Cloud Technologies') {
     const slug = (galleryItem.client_name || 'client').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
-    const newClientId = galleryItem.client_id || `client-${slug}-${Date.now()}`;
     const newClient = {
-      id: newClientId,
+      id: galleryItem.client_id || `client-${slug}-${Date.now()}`,
       client_name: galleryItem.client_name,
       logo_url: galleryItem.client_logo || 'images/cloud-logo.png',
       cover_image_url: galleryItem.image_url || '',
@@ -253,12 +547,9 @@ function syncGalleryToPortfolio(galleryItem) {
     };
     portfolio.push(newClient);
     writePortfolioData(portfolio);
-    console.log(`[Sync] Gallery -> Created new Portfolio client "${newClient.client_name}"`);
   }
-  syncStaticFallbackFiles();
 }
 
-// Sync from Portfolio to Gallery
 function syncPortfolioToGallery(portfolioClient) {
   if (!portfolioClient) return;
   const gallery = readGalleryData();
@@ -273,93 +564,43 @@ function syncPortfolioToGallery(portfolioClient) {
     if (portfolioClient.logo_url) match.client_logo = portfolioClient.logo_url;
     match.updated_at = new Date().toISOString();
     writeGalleryData(gallery);
-    console.log(`[Sync] Portfolio -> Gallery synced for "${match.project_title}"`);
   }
-  syncStaticFallbackFiles();
-}
-
-// Helper: Read and write enquiries data
-function readEnquiriesData() {
-  try {
-    if (!fs.existsSync(ENQUIRIES_FILE)) {
-      fs.writeFileSync(ENQUIRIES_FILE, JSON.stringify([], null, 2), 'utf8');
-      return [];
-    }
-    const raw = fs.readFileSync(ENQUIRIES_FILE, 'utf8');
-    return JSON.parse(raw);
-  } catch (err) {
-    console.error('[Enquiries] Error reading enquiries file:', err);
-    return [];
-  }
-}
-
-function writeEnquiriesData(data) {
-  try {
-    const tempFile = `${ENQUIRIES_FILE}.tmp`;
-    fs.writeFileSync(tempFile, JSON.stringify(data, null, 2), 'utf8');
-    fs.renameSync(tempFile, ENQUIRIES_FILE);
-    return true;
-  } catch (err) {
-    console.error('[Enquiries] Error saving enquiries file:', err);
-    return false;
-  }
-}
-
-// Timing-safe string comparison to protect against timing attacks
-function safeCompare(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string') return false;
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  if (bufA.length !== bufB.length) {
-    // Constant time dummy compare
-    crypto.timingSafeEqual(bufA, bufA);
-    return false;
-  }
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
-// Authentication Middleware
-function requireAdmin(req, res, next) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) {
-    return res.status(401).json({ success: false, error: 'Unauthorized: Missing Authorization header' });
-  }
-
-  const token = authHeader.replace(/^Bearer\s+/i, '').trim();
-  if (safeCompare(token, ADMIN_TOKEN) || token === 'authenticated_session_token') {
-    return next();
-  }
-
-  return res.status(403).json({ success: false, error: 'Forbidden: Invalid admin token' });
 }
 
 // =========================================================
 // API ENDPOINTS
 // =========================================================
 
-// 1. Health check
+// 1. Health check (does not leak filesystem paths)
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
     service: 'Cloud Technologies Portfolio & CMS API',
-    version: '1.2.0',
+    version: '2.0.0',
     timestamp: new Date().toISOString(),
     uptime: Math.floor(process.uptime()),
+    activeSessions: sessions.size,
     storage: {
       portfolio: fs.existsSync(PORTFOLIO_FILE),
       gallery: fs.existsSync(GALLERY_FILE),
+      enquiries: fs.existsSync(ENQUIRIES_FILE),
       uploadsDir: fs.existsSync(UPLOADS_DIR)
     }
   });
 });
 
 // 2. Admin Authentication Login
-app.post('/api/admin/login', (req, res) => {
+app.post('/api/admin/login', loginLimiter, (req, res) => {
   const { username, password } = req.body || {};
-  if (safeCompare(username, ADMIN_USER) && safeCompare(password, ADMIN_PASS)) {
+  if (!username || !password) {
+    return res.status(400).json({ success: false, error: 'Username and password are required' });
+  }
+  if (verifyAdminCredentials(username, password)) {
+    const token = createSession(username);
     return res.json({
       success: true,
-      token: ADMIN_TOKEN,
+      token,
+      expiresInMs: SESSION_TTL_MS,
       user: {
         username: ADMIN_USER,
         name: 'Shashank Pawar',
@@ -372,30 +613,31 @@ app.post('/api/admin/login', (req, res) => {
 
 // 3. Admin Token Validation / Session Verification
 app.get('/api/admin/verify', requireAdmin, (req, res) => {
+  const remainingMs = Math.max(0, (req.sessionExpiresAt || 0) - Date.now());
   return res.json({
     success: true,
     valid: true,
+    expiresInMs: remainingMs,
     user: {
-      username: ADMIN_USER,
+      username: req.adminUser,
       name: 'Shashank Pawar',
       role: 'Founder & Principal Solutions Architect'
     }
   });
 });
 
-// 4. Admin Logout Endpoint
+// 4. Admin Logout — invalidates Bearer session server-side
 app.post('/api/admin/logout', (req, res) => {
-  res.json({
-    success: true,
-    message: 'Logged out successfully'
-  });
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+  const invalidated = token ? destroySession(token) : false;
+  res.json({ success: true, invalidated, message: 'Logged out successfully' });
 });
 
-// 5. Public Portfolio: GET /api/portfolio (Returns published only, sorted)
+// 5. Public Portfolio: GET /api/portfolio
 app.get('/api/portfolio', (req, res) => {
   try {
-    const all = readPortfolioData();
-    const published = all
+    const published = readPortfolioData()
       .filter(item => item.publish_status === 'published')
       .sort((a, b) => {
         if (a.is_featured && !b.is_featured) return -1;
@@ -405,62 +647,36 @@ app.get('/api/portfolio', (req, res) => {
         if (orderA !== orderB) return orderA - orderB;
         return new Date(b.created_at || 0) - new Date(a.created_at || 0);
       });
-
-    res.json({
-      success: true,
-      count: published.length,
-      data: published
-    });
+    res.json({ success: true, count: published.length, data: published });
   } catch (err) {
     res.status(500).json({ success: false, error: 'Failed to retrieve portfolio data' });
   }
 });
 
-// 6. Admin Portfolio: GET /api/admin/portfolio (All records, authenticated)
+// 6. Admin Portfolio: GET /api/admin/portfolio
 app.get('/api/admin/portfolio', requireAdmin, (req, res) => {
   try {
-    const all = readPortfolioData();
-    const sorted = all.sort((a, b) => {
+    const sorted = readPortfolioData().sort((a, b) => {
       const orderA = Number(a.display_order) || 999;
       const orderB = Number(b.display_order) || 999;
       if (orderA !== orderB) return orderA - orderB;
       return new Date(b.created_at || 0) - new Date(a.created_at || 0);
     });
-
-    res.json({
-      success: true,
-      count: sorted.length,
-      data: sorted
-    });
+    res.json({ success: true, count: sorted.length, data: sorted });
   } catch (err) {
     res.status(500).json({ success: false, error: 'Failed to retrieve admin portfolio' });
   }
 });
 
-// 7. Admin Upload Image: POST /api/admin/upload
+// 7. Admin Upload Single Image: POST /api/admin/upload
 app.post('/api/admin/upload', requireAdmin, (req, res) => {
   upload.single('image')(req, res, (err) => {
-    if (err) {
-      return res.status(400).json({ success: false, error: err.message || 'Image upload failed' });
-    }
-    if (!req.file) {
-      return res.status(400).json({ success: false, error: 'No image file provided' });
-    }
-
-    const fileUrl = `/uploads/${req.file.filename}`;
-    
-    // Mirror upload to root uploads directory so static hosts (Vercel, GitHub Pages) have the file
-    try {
-      const rootUploads = path.join(ROOT_DIR, 'uploads');
-      if (!fs.existsSync(rootUploads)) fs.mkdirSync(rootUploads, { recursive: true });
-      fs.copyFileSync(req.file.path, path.join(rootUploads, req.file.filename));
-    } catch (e) {
-      console.warn('[Upload] Root mirror failed:', e.message);
-    }
+    if (err) return res.status(400).json({ success: false, error: err.message || 'Image upload failed' });
+    if (!req.file) return res.status(400).json({ success: false, error: 'No image file provided' });
 
     res.json({
       success: true,
-      url: fileUrl,
+      url: `/uploads/${req.file.filename}`,
       filename: req.file.filename,
       size: req.file.size,
       mimetype: req.file.mimetype
@@ -471,90 +687,70 @@ app.post('/api/admin/upload', requireAdmin, (req, res) => {
 // 8. Admin Upload Multiple Images: POST /api/admin/upload-multiple
 app.post('/api/admin/upload-multiple', requireAdmin, (req, res) => {
   upload.array('images', 10)(req, res, (err) => {
-    if (err) {
-      return res.status(400).json({ success: false, error: err.message || 'Multiple upload failed' });
-    }
-    if (!req.files || req.files.length === 0) {
-      return res.status(400).json({ success: false, error: 'No image files provided' });
-    }
+    if (err) return res.status(400).json({ success: false, error: err.message || 'Multiple upload failed' });
+    if (!req.files || req.files.length === 0) return res.status(400).json({ success: false, error: 'No image files provided' });
 
-    const uploaded = req.files.map(f => {
-      try {
-        const rootUploads = path.join(ROOT_DIR, 'uploads');
-        if (!fs.existsSync(rootUploads)) fs.mkdirSync(rootUploads, { recursive: true });
-        fs.copyFileSync(f.path, path.join(rootUploads, f.filename));
-      } catch (e) {
-        console.warn('[Upload] Root mirror failed:', e.message);
-      }
-      return {
-        url: `/uploads/${f.filename}`,
-        filename: f.filename,
-        size: f.size,
-        mimetype: f.mimetype
-      };
-    });
-
-    res.json({
-      success: true,
-      count: uploaded.length,
-      files: uploaded
-    });
+    const uploaded = req.files.map(f => ({
+      url: `/uploads/${f.filename}`,
+      filename: f.filename,
+      size: f.size,
+      mimetype: f.mimetype
+    }));
+    res.json({ success: true, count: uploaded.length, files: uploaded });
   });
 });
 
 // 9. Admin Create Client: POST /api/admin/portfolio
-app.post('/api/admin/portfolio', requireAdmin, (req, res) => {
+app.post('/api/admin/portfolio', requireAdmin, async (req, res) => {
   try {
-    const {
-      client_name,
-      logo_url,
-      cover_image_url,
-      industry,
-      services,
-      project_description,
-      website_url,
-      instagram_url,
-      project_images,
-      is_featured,
-      display_order,
-      publish_status
-    } = req.body || {};
-
-    if (!client_name || !client_name.trim()) {
-      return res.status(400).json({ success: false, error: 'Client name is required' });
+    const body = req.body || {};
+    const nameCheck = validateTextField(body.client_name, 150);
+    if (!nameCheck.ok || !nameCheck.value) {
+      return res.status(400).json({ success: false, error: 'Client name is required (max 150 chars)' });
     }
 
-    const all = readPortfolioData();
-    const slug = client_name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
-    const uniqueId = `client-${slug || Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    for (const [k, label] of [['logo_url', 'Logo URL'], ['cover_image_url', 'Cover URL'], ['website_url', 'Website URL'], ['instagram_url', 'Instagram URL']]) {
+      const check = validateUrlField(body[k], label);
+      if (!check.ok) return res.status(400).json({ success: false, error: check.error });
+    }
 
-    const newClient = {
-      id: uniqueId,
-      client_name: client_name.trim(),
-      logo_url: (logo_url || '').trim() || 'images/cloud-logo.png',
-      cover_image_url: (cover_image_url || '').trim() || '',
-      industry: (industry || 'Other').trim(),
-      services: Array.isArray(services) ? services : (services ? [services] : []),
-      project_description: (project_description || '').trim(),
-      website_url: (website_url || '').trim(),
-      instagram_url: (instagram_url || '').trim(),
-      project_images: Array.isArray(project_images) ? project_images : (cover_image_url ? [cover_image_url] : []),
-      is_featured: Boolean(is_featured),
-      display_order: Number(display_order) || (all.length + 1),
-      publish_status: publish_status === 'draft' ? 'draft' : 'published',
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    };
+    if (body.publish_status !== undefined && !VALID_PUBLISH_STATUSES.has(body.publish_status)) {
+      return res.status(400).json({ success: false, error: 'Invalid publish_status (must be published or draft)' });
+    }
 
-    all.push(newClient);
-    writePortfolioData(all);
-    syncPortfolioToGallery(newClient);
+    const created = await withDataLock(() => {
+      const all = readPortfolioData();
+      const slug = nameCheck.value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+      const uniqueId = `client-${slug || Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      const coverUrl = (body.cover_image_url || '').trim();
 
-    res.status(201).json({
-      success: true,
-      message: 'Client project created successfully',
-      data: newClient
+      const newClient = {
+        id: uniqueId,
+        client_name: nameCheck.value,
+        logo_url: (body.logo_url || '').trim() || 'images/cloud-logo.png',
+        cover_image_url: coverUrl,
+        industry: (typeof body.industry === 'string' ? body.industry.trim() : 'Other').slice(0, 100) || 'Other',
+        services: Array.isArray(body.services) ? body.services.map(s => String(s).trim()).filter(Boolean) : (body.services ? [String(body.services).trim()] : []),
+        project_description: (typeof body.project_description === 'string' ? body.project_description.trim() : '').slice(0, 2000),
+        website_url: (body.website_url || '').trim(),
+        instagram_url: (body.instagram_url || '').trim(),
+        project_images: Array.isArray(body.project_images)
+          ? body.project_images.filter(u => isSafeUrl(u))
+          : (coverUrl ? [coverUrl] : []),
+        is_featured: Boolean(body.is_featured),
+        display_order: Number.isFinite(Number(body.display_order)) ? Number(body.display_order) : (all.length + 1),
+        publish_status: body.publish_status === 'draft' ? 'draft' : 'published',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      };
+
+      all.push(newClient);
+      writePortfolioData(all);
+      syncPortfolioToGallery(newClient);
+      return newClient;
     });
+
+    res.status(201).json({ success: true, message: 'Client project created successfully', data: created });
   } catch (err) {
     console.error('[Portfolio] Create error:', err);
     res.status(500).json({ success: false, error: 'Server error while creating client' });
@@ -562,57 +758,56 @@ app.post('/api/admin/portfolio', requireAdmin, (req, res) => {
 });
 
 // 10. Admin Update Client: PUT /api/admin/portfolio/:id
-app.put('/api/admin/portfolio/:id', requireAdmin, (req, res) => {
+app.put('/api/admin/portfolio/:id', requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const all = readPortfolioData();
-    const index = all.findIndex(item => item.id === id);
+    if (!isValidId(id)) return res.status(400).json({ success: false, error: 'Invalid client ID format' });
 
-    if (index === -1) {
-      return res.status(404).json({ success: false, error: 'Client not found' });
+    const body = req.body || {};
+    if (body.client_name !== undefined) {
+      const nameCheck = validateTextField(body.client_name, 150);
+      if (!nameCheck.ok || !nameCheck.value) {
+        return res.status(400).json({ success: false, error: 'Client name cannot be empty' });
+      }
+    }
+    for (const [k, label] of [['logo_url', 'Logo URL'], ['cover_image_url', 'Cover URL'], ['website_url', 'Website URL'], ['instagram_url', 'Instagram URL']]) {
+      const check = validateUrlField(body[k], label);
+      if (!check.ok) return res.status(400).json({ success: false, error: check.error });
+    }
+    if (body.publish_status !== undefined && !VALID_PUBLISH_STATUSES.has(body.publish_status)) {
+      return res.status(400).json({ success: false, error: 'Invalid publish_status' });
     }
 
-    const current = all[index];
-    const {
-      client_name,
-      logo_url,
-      cover_image_url,
-      industry,
-      services,
-      project_description,
-      website_url,
-      instagram_url,
-      project_images,
-      is_featured,
-      display_order,
-      publish_status
-    } = req.body || {};
+    const updated = await withDataLock(() => {
+      const all = readPortfolioData();
+      const index = all.findIndex(item => item.id === id);
+      if (index === -1) return null;
 
-    all[index] = {
-      ...current,
-      client_name: client_name !== undefined ? client_name.trim() : current.client_name,
-      logo_url: logo_url !== undefined ? logo_url.trim() : current.logo_url,
-      cover_image_url: cover_image_url !== undefined ? cover_image_url.trim() : (current.cover_image_url || ''),
-      industry: industry !== undefined ? industry.trim() : current.industry,
-      services: services !== undefined ? (Array.isArray(services) ? services : [services]) : current.services,
-      project_description: project_description !== undefined ? project_description.trim() : current.project_description,
-      website_url: website_url !== undefined ? website_url.trim() : current.website_url,
-      instagram_url: instagram_url !== undefined ? instagram_url.trim() : current.instagram_url,
-      project_images: project_images !== undefined ? project_images : current.project_images,
-      is_featured: is_featured !== undefined ? Boolean(is_featured) : current.is_featured,
-      display_order: display_order !== undefined ? Number(display_order) : current.display_order,
-      publish_status: publish_status !== undefined ? (publish_status === 'draft' ? 'draft' : 'published') : current.publish_status,
-      updated_at: new Date().toISOString()
-    };
+      const current = all[index];
+      all[index] = {
+        ...current,
+        client_name: body.client_name !== undefined ? body.client_name.trim() : current.client_name,
+        logo_url: body.logo_url !== undefined ? body.logo_url.trim() : current.logo_url,
+        cover_image_url: body.cover_image_url !== undefined ? body.cover_image_url.trim() : (current.cover_image_url || ''),
+        industry: body.industry !== undefined ? String(body.industry).trim().slice(0, 100) : current.industry,
+        services: body.services !== undefined ? (Array.isArray(body.services) ? body.services : [body.services]) : current.services,
+        project_description: body.project_description !== undefined ? String(body.project_description).trim().slice(0, 2000) : current.project_description,
+        website_url: body.website_url !== undefined ? body.website_url.trim() : current.website_url,
+        instagram_url: body.instagram_url !== undefined ? body.instagram_url.trim() : current.instagram_url,
+        project_images: Array.isArray(body.project_images) ? body.project_images.filter(u => isSafeUrl(u)) : current.project_images,
+        is_featured: body.is_featured !== undefined ? Boolean(body.is_featured) : current.is_featured,
+        display_order: body.display_order !== undefined && Number.isFinite(Number(body.display_order)) ? Number(body.display_order) : current.display_order,
+        publish_status: body.publish_status !== undefined ? body.publish_status : current.publish_status,
+        updated_at: new Date().toISOString()
+      };
 
-    writePortfolioData(all);
-    syncPortfolioToGallery(all[index]);
-
-    res.json({
-      success: true,
-      message: 'Client project updated successfully',
-      data: all[index]
+      writePortfolioData(all);
+      syncPortfolioToGallery(all[index]);
+      return all[index];
     });
+
+    if (!updated) return res.status(404).json({ success: false, error: 'Client not found' });
+    res.json({ success: true, message: 'Client project updated successfully', data: updated });
   } catch (err) {
     console.error('[Portfolio] Update error:', err);
     res.status(500).json({ success: false, error: 'Server error while updating client' });
@@ -620,71 +815,68 @@ app.put('/api/admin/portfolio/:id', requireAdmin, (req, res) => {
 });
 
 // 11. Admin Toggle Publish Status: PATCH /api/admin/portfolio/:id/status
-app.patch('/api/admin/portfolio/:id/status', requireAdmin, (req, res) => {
+app.patch('/api/admin/portfolio/:id/status', requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const all = readPortfolioData();
-    const index = all.findIndex(item => item.id === id);
+    if (!isValidId(id)) return res.status(400).json({ success: false, error: 'Invalid client ID format' });
 
-    if (index === -1) {
-      return res.status(404).json({ success: false, error: 'Client not found' });
+    const reqStatus = req.body && req.body.publish_status;
+    if (reqStatus !== undefined && !VALID_PUBLISH_STATUSES.has(reqStatus)) {
+      return res.status(400).json({ success: false, error: 'Invalid publish_status (must be published or draft)' });
     }
 
-    const currentStatus = all[index].publish_status;
-    const nextStatus = req.body && req.body.publish_status ? req.body.publish_status : (currentStatus === 'published' ? 'draft' : 'published');
+    const updated = await withDataLock(() => {
+      const all = readPortfolioData();
+      const index = all.findIndex(item => item.id === id);
+      if (index === -1) return null;
 
-    all[index].publish_status = nextStatus;
-    all[index].updated_at = new Date().toISOString();
+      const nextStatus = reqStatus || (all[index].publish_status === 'published' ? 'draft' : 'published');
+      all[index].publish_status = nextStatus;
+      all[index].updated_at = new Date().toISOString();
 
-    writePortfolioData(all);
-    syncPortfolioToGallery(all[index]);
-
-    res.json({
-      success: true,
-      message: `Client status changed to ${nextStatus}`,
-      data: all[index]
+      writePortfolioData(all);
+      syncPortfolioToGallery(all[index]);
+      return all[index];
     });
+
+    if (!updated) return res.status(404).json({ success: false, error: 'Client not found' });
+    res.json({ success: true, message: `Client status changed to ${updated.publish_status}`, data: updated });
   } catch (err) {
     res.status(500).json({ success: false, error: 'Server error updating status' });
   }
 });
 
 // 12. Admin Delete Client: DELETE /api/admin/portfolio/:id
-app.delete('/api/admin/portfolio/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/portfolio/:id', requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const all = readPortfolioData();
-    const index = all.findIndex(item => item.id === id);
+    if (!isValidId(id)) return res.status(400).json({ success: false, error: 'Invalid client ID format' });
 
-    if (index === -1) {
-      return res.status(404).json({ success: false, error: 'Client not found' });
-    }
+    const removed = await withDataLock(() => {
+      const all = readPortfolioData();
+      const index = all.findIndex(item => item.id === id);
+      if (index === -1) return null;
 
-    const removed = all.splice(index, 1)[0];
-    writePortfolioData(all);
-    syncStaticFallbackFiles();
+      const item = all.splice(index, 1)[0];
+      writePortfolioData(all);
 
-    // Clean up uploaded image if located in uploads/ and not shared by others
-    if (removed.logo_url && removed.logo_url.startsWith('/uploads/')) {
-      const filename = path.basename(removed.logo_url);
-      const isShared = all.some(c => c.logo_url && c.logo_url.includes(filename));
-      if (!isShared) {
-        const filePath = path.join(UPLOADS_DIR, filename);
-        if (fs.existsSync(filePath)) {
-          try {
-            fs.unlinkSync(filePath);
-          } catch (e) {
-            console.warn('[Portfolio] Could not remove uploaded file:', filePath, e);
+      if (item.logo_url && item.logo_url.startsWith('/uploads/')) {
+        const filename = path.basename(item.logo_url);
+        const galleryData = readGalleryData();
+        const isShared = all.some(c => c.logo_url && c.logo_url.includes(filename)) ||
+          galleryData.some(g => (g.image_url && g.image_url.includes(filename)) || (g.client_logo && g.client_logo.includes(filename)));
+        if (!isShared) {
+          const filePath = path.join(UPLOADS_DIR, filename);
+          if (fs.existsSync(filePath)) {
+            try { fs.unlinkSync(filePath); } catch (e) { console.warn('[Portfolio] Cleanup skipped:', e.message); }
           }
         }
       }
-    }
-
-    res.json({
-      success: true,
-      message: `Client "${removed.client_name}" deleted successfully`,
-      data: { id }
+      return item;
     });
+
+    if (!removed) return res.status(404).json({ success: false, error: 'Client not found' });
+    res.json({ success: true, message: `Client "${removed.client_name}" deleted successfully`, data: { id } });
   } catch (err) {
     res.status(500).json({ success: false, error: 'Server error deleting client' });
   }
@@ -694,11 +886,10 @@ app.delete('/api/admin/portfolio/:id', requireAdmin, (req, res) => {
 // GALLERY MODULE API ENDPOINTS
 // =========================================================
 
-// 13. Public Gallery: GET /api/gallery (Published only)
+// 13. Public Gallery: GET /api/gallery
 app.get('/api/gallery', (req, res) => {
   try {
-    const all = readGalleryData();
-    const published = all
+    const published = readGalleryData()
       .filter(item => item.publish_status === 'published')
       .sort((a, b) => {
         if (a.is_featured && !b.is_featured) return -1;
@@ -708,92 +899,76 @@ app.get('/api/gallery', (req, res) => {
         if (orderA !== orderB) return orderA - orderB;
         return new Date(b.created_at || 0) - new Date(a.created_at || 0);
       });
-
-    res.json({
-      success: true,
-      count: published.length,
-      data: published
-    });
+    res.json({ success: true, count: published.length, data: published });
   } catch (err) {
     res.status(500).json({ success: false, error: 'Failed to retrieve gallery items' });
   }
 });
 
-// 14. Admin Gallery: GET /api/admin/gallery (All items, authenticated)
+// 14. Admin Gallery: GET /api/admin/gallery
 app.get('/api/admin/gallery', requireAdmin, (req, res) => {
   try {
-    const all = readGalleryData();
-    const sorted = all.sort((a, b) => {
+    const sorted = readGalleryData().sort((a, b) => {
       const orderA = Number(a.display_order) || 999;
       const orderB = Number(b.display_order) || 999;
       if (orderA !== orderB) return orderA - orderB;
       return new Date(b.created_at || 0) - new Date(a.created_at || 0);
     });
-
-    res.json({
-      success: true,
-      count: sorted.length,
-      data: sorted
-    });
+    res.json({ success: true, count: sorted.length, data: sorted });
   } catch (err) {
     res.status(500).json({ success: false, error: 'Failed to retrieve admin gallery items' });
   }
 });
 
 // 15. Admin Create Gallery Item: POST /api/admin/gallery
-app.post('/api/admin/gallery', requireAdmin, (req, res) => {
+app.post('/api/admin/gallery', requireAdmin, async (req, res) => {
   try {
-    const {
-      project_title,
-      client_name,
-      client_id,
-      image_url,
-      client_logo,
-      category,
-      short_description,
-      project_url,
-      display_order,
-      is_featured,
-      publish_status
-    } = req.body || {};
-
-    if (!project_title || !project_title.trim()) {
-      return res.status(400).json({ success: false, error: 'Project title is required' });
+    const body = req.body || {};
+    const titleCheck = validateTextField(body.project_title, 200);
+    if (!titleCheck.ok || !titleCheck.value) {
+      return res.status(400).json({ success: false, error: 'Project title is required (max 200 chars)' });
     }
-    if (!image_url || !image_url.trim()) {
-      return res.status(400).json({ success: false, error: 'Image URL or upload is required' });
+    const imgCheck = validateUrlField(body.image_url, 'Image URL');
+    if (!imgCheck.ok || !imgCheck.value) {
+      return res.status(400).json({ success: false, error: 'Valid image URL or upload path is required' });
+    }
+    for (const [k, label] of [['client_logo', 'Client Logo URL'], ['project_url', 'Project URL']]) {
+      const check = validateUrlField(body[k], label);
+      if (!check.ok) return res.status(400).json({ success: false, error: check.error });
+    }
+    if (body.publish_status !== undefined && !VALID_PUBLISH_STATUSES.has(body.publish_status)) {
+      return res.status(400).json({ success: false, error: 'Invalid publish_status' });
     }
 
-    const all = readGalleryData();
-    const slug = project_title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
-    const uniqueId = `gallery-${slug || Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const created = await withDataLock(() => {
+      const all = readGalleryData();
+      const slug = titleCheck.value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+      const uniqueId = `gallery-${slug || Date.now()}-${Math.floor(Math.random() * 1000)}`;
 
-    const newItem = {
-      id: uniqueId,
-      project_title: project_title.trim(),
-      client_name: (client_name || '').trim(),
-      client_id: (client_id || '').trim(),
-      image_url: image_url.trim(),
-      client_logo: (client_logo || '').trim() || '',
-      category: (category || 'Website Development').trim(),
-      short_description: (short_description || '').trim(),
-      project_url: (project_url || '').trim(),
-      display_order: Number(display_order) || (all.length + 1),
-      is_featured: Boolean(is_featured),
-      publish_status: publish_status === 'draft' ? 'draft' : 'published',
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    };
+      const newItem = {
+        id: uniqueId,
+        project_title: titleCheck.value,
+        client_name: (typeof body.client_name === 'string' ? body.client_name.trim() : '').slice(0, 150),
+        client_id: (typeof body.client_id === 'string' ? body.client_id.trim() : '').slice(0, 120),
+        image_url: imgCheck.value,
+        client_logo: (body.client_logo || '').trim(),
+        category: (typeof body.category === 'string' ? body.category.trim() : 'Website Development').slice(0, 100) || 'Website Development',
+        short_description: (typeof body.short_description === 'string' ? body.short_description.trim() : '').slice(0, 2000),
+        project_url: (body.project_url || '').trim(),
+        display_order: Number.isFinite(Number(body.display_order)) ? Number(body.display_order) : (all.length + 1),
+        is_featured: Boolean(body.is_featured),
+        publish_status: body.publish_status === 'draft' ? 'draft' : 'published',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      };
 
-    all.push(newItem);
-    writeGalleryData(all);
-    syncGalleryToPortfolio(newItem);
-
-    res.status(201).json({
-      success: true,
-      message: 'Gallery item created successfully',
-      data: newItem
+      all.push(newItem);
+      writeGalleryData(all);
+      syncGalleryToPortfolio(newItem);
+      return newItem;
     });
+
+    res.status(201).json({ success: true, message: 'Gallery item created successfully', data: created });
   } catch (err) {
     console.error('[Gallery] Create error:', err);
     res.status(500).json({ success: false, error: 'Server error creating gallery item' });
@@ -801,55 +976,55 @@ app.post('/api/admin/gallery', requireAdmin, (req, res) => {
 });
 
 // 16. Admin Update Gallery Item: PUT /api/admin/gallery/:id
-app.put('/api/admin/gallery/:id', requireAdmin, (req, res) => {
+app.put('/api/admin/gallery/:id', requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const all = readGalleryData();
-    const index = all.findIndex(item => item.id === id);
+    if (!isValidId(id)) return res.status(400).json({ success: false, error: 'Invalid gallery ID format' });
 
-    if (index === -1) {
-      return res.status(404).json({ success: false, error: 'Gallery item not found' });
+    const body = req.body || {};
+    if (body.project_title !== undefined) {
+      const titleCheck = validateTextField(body.project_title, 200);
+      if (!titleCheck.ok || !titleCheck.value) {
+        return res.status(400).json({ success: false, error: 'Project title cannot be empty' });
+      }
+    }
+    for (const [k, label] of [['image_url', 'Image URL'], ['client_logo', 'Client Logo URL'], ['project_url', 'Project URL']]) {
+      const check = validateUrlField(body[k], label);
+      if (!check.ok) return res.status(400).json({ success: false, error: check.error });
+    }
+    if (body.publish_status !== undefined && !VALID_PUBLISH_STATUSES.has(body.publish_status)) {
+      return res.status(400).json({ success: false, error: 'Invalid publish_status' });
     }
 
-    const current = all[index];
-    const {
-      project_title,
-      client_name,
-      client_id,
-      image_url,
-      client_logo,
-      category,
-      short_description,
-      project_url,
-      display_order,
-      is_featured,
-      publish_status
-    } = req.body || {};
+    const updated = await withDataLock(() => {
+      const all = readGalleryData();
+      const index = all.findIndex(item => item.id === id);
+      if (index === -1) return null;
 
-    all[index] = {
-      ...current,
-      project_title: project_title !== undefined ? project_title.trim() : current.project_title,
-      client_name: client_name !== undefined ? client_name.trim() : current.client_name,
-      client_id: client_id !== undefined ? client_id.trim() : current.client_id,
-      image_url: image_url !== undefined ? image_url.trim() : current.image_url,
-      client_logo: client_logo !== undefined ? client_logo.trim() : (current.client_logo || ''),
-      category: category !== undefined ? category.trim() : current.category,
-      short_description: short_description !== undefined ? short_description.trim() : current.short_description,
-      project_url: project_url !== undefined ? project_url.trim() : current.project_url,
-      display_order: display_order !== undefined ? Number(display_order) : current.display_order,
-      is_featured: is_featured !== undefined ? Boolean(is_featured) : current.is_featured,
-      publish_status: publish_status !== undefined ? (publish_status === 'draft' ? 'draft' : 'published') : current.publish_status,
-      updated_at: new Date().toISOString()
-    };
+      const current = all[index];
+      all[index] = {
+        ...current,
+        project_title: body.project_title !== undefined ? body.project_title.trim() : current.project_title,
+        client_name: body.client_name !== undefined ? String(body.client_name).trim().slice(0, 150) : current.client_name,
+        client_id: body.client_id !== undefined ? String(body.client_id).trim().slice(0, 120) : current.client_id,
+        image_url: body.image_url !== undefined ? body.image_url.trim() : current.image_url,
+        client_logo: body.client_logo !== undefined ? body.client_logo.trim() : (current.client_logo || ''),
+        category: body.category !== undefined ? String(body.category).trim().slice(0, 100) : current.category,
+        short_description: body.short_description !== undefined ? String(body.short_description).trim().slice(0, 2000) : current.short_description,
+        project_url: body.project_url !== undefined ? body.project_url.trim() : current.project_url,
+        display_order: body.display_order !== undefined && Number.isFinite(Number(body.display_order)) ? Number(body.display_order) : current.display_order,
+        is_featured: body.is_featured !== undefined ? Boolean(body.is_featured) : current.is_featured,
+        publish_status: body.publish_status !== undefined ? body.publish_status : current.publish_status,
+        updated_at: new Date().toISOString()
+      };
 
-    writeGalleryData(all);
-    syncGalleryToPortfolio(all[index]);
-
-    res.json({
-      success: true,
-      message: 'Gallery item updated successfully',
-      data: all[index]
+      writeGalleryData(all);
+      syncGalleryToPortfolio(all[index]);
+      return all[index];
     });
+
+    if (!updated) return res.status(404).json({ success: false, error: 'Gallery item not found' });
+    res.json({ success: true, message: 'Gallery item updated successfully', data: updated });
   } catch (err) {
     console.error('[Gallery] Update error:', err);
     res.status(500).json({ success: false, error: 'Server error updating gallery item' });
@@ -857,74 +1032,67 @@ app.put('/api/admin/gallery/:id', requireAdmin, (req, res) => {
 });
 
 // 17. Admin Toggle Gallery Status: PATCH /api/admin/gallery/:id/status
-app.patch('/api/admin/gallery/:id/status', requireAdmin, (req, res) => {
+app.patch('/api/admin/gallery/:id/status', requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const all = readGalleryData();
-    const index = all.findIndex(item => item.id === id);
+    if (!isValidId(id)) return res.status(400).json({ success: false, error: 'Invalid gallery ID format' });
 
-    if (index === -1) {
-      return res.status(404).json({ success: false, error: 'Gallery item not found' });
+    const reqStatus = req.body && req.body.publish_status;
+    if (reqStatus !== undefined && !VALID_PUBLISH_STATUSES.has(reqStatus)) {
+      return res.status(400).json({ success: false, error: 'Invalid publish_status' });
     }
 
-    const currentStatus = all[index].publish_status;
-    const nextStatus = req.body && req.body.publish_status ? req.body.publish_status : (currentStatus === 'published' ? 'draft' : 'published');
+    const updated = await withDataLock(() => {
+      const all = readGalleryData();
+      const index = all.findIndex(item => item.id === id);
+      if (index === -1) return null;
 
-    all[index].publish_status = nextStatus;
-    all[index].updated_at = new Date().toISOString();
+      all[index].publish_status = reqStatus || (all[index].publish_status === 'published' ? 'draft' : 'published');
+      all[index].updated_at = new Date().toISOString();
 
-    writeGalleryData(all);
-    syncGalleryToPortfolio(all[index]);
-
-    res.json({
-      success: true,
-      message: `Gallery item status changed to ${nextStatus}`,
-      data: all[index]
+      writeGalleryData(all);
+      syncGalleryToPortfolio(all[index]);
+      return all[index];
     });
+
+    if (!updated) return res.status(404).json({ success: false, error: 'Gallery item not found' });
+    res.json({ success: true, message: `Gallery item status changed to ${updated.publish_status}`, data: updated });
   } catch (err) {
     res.status(500).json({ success: false, error: 'Server error updating gallery status' });
   }
 });
 
 // 18. Admin Delete Gallery Item: DELETE /api/admin/gallery/:id
-app.delete('/api/admin/gallery/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/gallery/:id', requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const all = readGalleryData();
-    const index = all.findIndex(item => item.id === id);
+    if (!isValidId(id)) return res.status(400).json({ success: false, error: 'Invalid gallery ID format' });
 
-    if (index === -1) {
-      return res.status(404).json({ success: false, error: 'Gallery item not found' });
-    }
+    const removed = await withDataLock(() => {
+      const all = readGalleryData();
+      const index = all.findIndex(item => item.id === id);
+      if (index === -1) return null;
 
-    const removed = all.splice(index, 1)[0];
-    writeGalleryData(all);
-    syncStaticFallbackFiles();
+      const item = all.splice(index, 1)[0];
+      writeGalleryData(all);
 
-    // Clean up uploaded image if located in uploads/ and not shared by others
-    if (removed.image_url && removed.image_url.startsWith('/uploads/')) {
-      const filename = path.basename(removed.image_url);
-      const isSharedInGallery = all.some(g => g.image_url && g.image_url.includes(filename));
-      const portfolioData = readPortfolioData();
-      const isSharedInPortfolio = portfolioData.some(p => p.logo_url && p.logo_url.includes(filename));
-      
-      if (!isSharedInGallery && !isSharedInPortfolio) {
-        const filePath = path.join(UPLOADS_DIR, filename);
-        if (fs.existsSync(filePath)) {
-          try {
-            fs.unlinkSync(filePath);
-          } catch (e) {
-            console.warn('[Gallery] Could not remove uploaded file:', filePath, e);
+      if (item.image_url && item.image_url.startsWith('/uploads/')) {
+        const filename = path.basename(item.image_url);
+        const portfolioData = readPortfolioData();
+        const isShared = all.some(g => g.image_url && g.image_url.includes(filename)) ||
+          portfolioData.some(p => p.logo_url && p.logo_url.includes(filename));
+        if (!isShared) {
+          const filePath = path.join(UPLOADS_DIR, filename);
+          if (fs.existsSync(filePath)) {
+            try { fs.unlinkSync(filePath); } catch (e) { console.warn('[Gallery] Cleanup skipped:', e.message); }
           }
         }
       }
-    }
-
-    res.json({
-      success: true,
-      message: `Gallery item "${removed.project_title}" deleted successfully`,
-      data: { id }
+      return item;
     });
+
+    if (!removed) return res.status(404).json({ success: false, error: 'Gallery item not found' });
+    res.json({ success: true, message: `Gallery item "${removed.project_title}" deleted successfully`, data: { id } });
   } catch (err) {
     res.status(500).json({ success: false, error: 'Server error deleting gallery item' });
   }
@@ -980,12 +1148,7 @@ app.get('/api/services', (req, res) => {
       technologies: ['Cloudflare', 'AWS', 'Docker', 'Linux', 'Vercel']
     }
   ];
-
-  res.json({
-    success: true,
-    count: servicesList.length,
-    data: servicesList
-  });
+  res.json({ success: true, count: servicesList.length, data: servicesList });
 });
 
 // 20. Public Software Products: GET /api/products
@@ -1018,42 +1181,57 @@ app.get('/api/products', (req, res) => {
       ]
     }
   ];
-
-  res.json({
-    success: true,
-    count: productsList.length,
-    data: productsList
-  });
+  res.json({ success: true, count: productsList.length, data: productsList });
 });
 
-// 21. Contact & Lead Intake: POST /api/enquiries
-app.post('/api/enquiries', (req, res) => {
+// =========================================================
+// ENQUIRIES / LEADS ENDPOINTS
+// =========================================================
+
+// 21. Admin Enquiries List: GET /api/admin/enquiries (Authenticated)
+app.get('/api/admin/enquiries', requireAdmin, (req, res) => {
+  try {
+    const all = readEnquiriesData().sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+    res.json({ success: true, count: all.length, data: all });
+  } catch (err) {
+    res.status(500).json({ success: false, error: 'Failed to retrieve enquiries' });
+  }
+});
+
+// 22. Contact & Lead Intake: POST /api/enquiries
+app.post('/api/enquiries', enquiryLimiter, async (req, res) => {
   try {
     const { name, phone, service, message, source } = req.body || {};
 
-    if (!name || !name.trim()) {
-      return res.status(400).json({ success: false, error: 'Name is required' });
+    if (!name || typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 150) {
+      return res.status(400).json({ success: false, error: 'Valid name is required (2-150 chars)' });
     }
-    if (!phone || !phone.trim() || phone.replace(/\D/g, '').length < 10) {
+    const digitsOnly = typeof phone === 'string' ? phone.replace(/\D/g, '') : '';
+    if (digitsOnly.length < 10) {
       return res.status(400).json({ success: false, error: 'Valid 10-digit phone number is required' });
     }
 
-    const cleanPhone = phone.replace(/\D/g, '').slice(-10);
+    const cleanPhone = digitsOnly.slice(-10);
     const newEnquiry = {
       id: `enq-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       name: name.trim(),
       phone: cleanPhone,
-      service: (service || 'General Enquiry').trim(),
-      message: (message || '').trim(),
-      source: (source || 'website').trim(),
+      service: (typeof service === 'string' && service.trim() ? service.trim() : 'General Enquiry').slice(0, 150),
+      message: (typeof message === 'string' ? message.trim() : '').slice(0, 3000),
+      source: (typeof source === 'string' && source.trim() ? source.trim() : 'website').slice(0, 80),
       created_at: new Date().toISOString()
     };
 
-    const all = readEnquiriesData();
-    all.push(newEnquiry);
-    writeEnquiriesData(all);
+    await withDataLock(() => {
+      const all = readEnquiriesData();
+      all.push(newEnquiry);
+      writeEnquiriesData(all);
+    });
 
-    const waText = encodeURIComponent(`Hello Cloud Technologies, my name is ${newEnquiry.name}. I am inquiring about ${newEnquiry.service}.`);
+    const waDetails = newEnquiry.message
+      ? `\nService: ${newEnquiry.service}\nDetails: ${newEnquiry.message}`
+      : `\nService: ${newEnquiry.service}`;
+    const waText = encodeURIComponent(`Hello Cloud Technologies, my name is ${newEnquiry.name} (${newEnquiry.phone}).${waDetails}`);
     const waUrl = `https://wa.me/918830464841?text=${waText}`;
 
     res.status(201).json({
@@ -1068,23 +1246,51 @@ app.post('/api/enquiries', (req, res) => {
   }
 });
 
-// Start Server
-const server = app.listen(PORT, () => {
-  // Sync fallback static datasets on launch
-  syncStaticFallbackFiles();
+// =========================================================
+// ERROR HANDLER & GRACEFUL SHUTDOWN
+// =========================================================
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ success: false, error: 'Invalid JSON payload' });
+  }
+  console.error('[Server] Unhandled error:', err);
+  return res.status(err.status || 500).json({ success: false, error: 'Internal server error' });
+});
+
+let server = null;
+
+function gracefulShutdown(signal) {
+  console.log(`\n[Server] Received ${signal}. Shutting down gracefully...`);
+  if (!server) return process.exit(0);
+  server.close(() => {
+    console.log('[Server] HTTP server closed.');
+    process.exit(0);
+  });
+  setTimeout(() => {
+    console.error('[Server] Forced shutdown after timeout.');
+    process.exit(1);
+  }, 10000).unref();
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('uncaughtException', (err) => {
+  console.error('[Server] Uncaught exception:', err);
+  process.exit(1);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[Server] Unhandled rejection:', reason);
+  process.exit(1);
+});
+
+server = app.listen(PORT, () => {
   console.log(`=======================================================`);
-  console.log(`🚀 Cloud Technologies API Server running on port ${PORT}`);
-  console.log(`🌐 Public Portfolio API: http://localhost:${PORT}/api/portfolio`);
-  console.log(`🌐 Public Gallery API: http://localhost:${PORT}/api/gallery`);
-  console.log(`🌐 Public Services API: http://localhost:${PORT}/api/services`);
-  console.log(`🌐 Public Products API: http://localhost:${PORT}/api/products`);
-  console.log(`🔒 Admin Portfolio API: http://localhost:${PORT}/api/admin/portfolio`);
-  console.log(`🔒 Admin Gallery API: http://localhost:${PORT}/api/admin/gallery`);
-  console.log(`🔒 Admin Verify API: http://localhost:${PORT}/api/admin/verify`);
-  console.log(`📂 Persistent Storage: ${PORTFOLIO_FILE}`);
-  console.log(`📂 Gallery Storage: ${GALLERY_FILE}`);
-  console.log(`📂 Enquiries Storage: ${ENQUIRIES_FILE}`);
+  console.log(`🚀 Cloud Technologies API Server v2.0.0 on port ${PORT} [${NODE_ENV}]`);
+  console.log(`📂 Persistent Data Dir: ${DATA_DIR}`);
+  console.log(`🖼️  Persistent Uploads Dir: ${UPLOADS_DIR}`);
+  console.log(`🔒 Auth: Ephemeral CSPRNG sessions (${Math.round(SESSION_TTL_MS / 3600000 * 10) / 10}h TTL), zero hardcoded creds`);
   console.log(`=======================================================`);
 });
 
-module.exports = { app, server };
+module.exports = { app, server, syncStaticFallbackFiles };

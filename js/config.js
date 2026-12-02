@@ -2,16 +2,16 @@
 // This enables automatic switching between local development, deployed Render API, and GitHub Pages.
 
 (function() {
-  const isLocal = window.location.hostname === 'localhost' || 
-                  window.location.hostname === '127.0.0.1' || 
-                  window.location.protocol === 'file:';
+  const isLocalFile = window.location.protocol === 'file:';
+  const isSeparateDevPort = (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') &&
+                            ['3000', '5500', '8080'].includes(window.location.port);
 
   // Configurable backend URL. On production, update this or set window.CLOUD_API_OVERRIDE
   const PRODUCTION_API_URL = window.CLOUD_API_OVERRIDE || '';
 
   window.CLOUD_CONFIG = {
-    // When local, use local backend on port 5000; when deployed, use configured production URL or same-origin
-    apiUrl: isLocal ? 'http://localhost:5000' : (PRODUCTION_API_URL || ''),
+    // Use same-origin by default when served by Express (dev/prod); fallback to :5000 for file:// or static dev servers
+    apiUrl: (isLocalFile || isSeparateDevPort) ? 'http://localhost:5000' : (PRODUCTION_API_URL || ''),
     brand: {
       name: 'Cloud Technologies',
       tagline: 'Building Digital Solutions That Help Businesses Grow',

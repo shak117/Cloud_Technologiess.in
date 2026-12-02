@@ -1,3 +1,6 @@
 node_modules/
 package-lock.json
 *.log
+server/.env
+.persistent-storage/
+uploads/

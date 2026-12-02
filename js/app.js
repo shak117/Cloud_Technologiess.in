@@ -71,7 +71,7 @@ function initLeadForm() {
   const form = document.getElementById("leadGenerationForm");
   if (!form) return;
 
-  form.addEventListener("submit", (e) => {
+  form.addEventListener("submit", async (e) => {
     e.preventDefault();
 
     // Anti-Spam Check 1: Honeypot field (bots fill hidden fields)
@@ -155,7 +155,7 @@ function initLeadForm() {
       adminNotes: "Received via Website Lead Form."
     };
 
-    // Save to localStorage backend backup
+    // Save to localStorage backup
     try {
       const existing = localStorage.getItem(LEADS_STORAGE_KEY) || "[]";
       const list = JSON.parse(existing);
@@ -165,9 +165,43 @@ function initLeadForm() {
       console.warn("Storage error saving lead:", err);
     }
 
-    // Build Form-to-WhatsApp Message
+    // Fallback WhatsApp URL in case backend is temporarily unavailable
     const waMessage = `Hello Cloud Technologies,\n\nI would like to discuss a project.\n\nName: ${lead.name}\nMobile: ${lead.phone}\nService: ${lead.service}\nRequirements: ${lead.requirements}\n\nPlease contact me regarding this enquiry.`;
-    const waUrl = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(waMessage)}`;
+    let waUrl = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(waMessage)}`;
+
+    const submitBtn = form.querySelector('button[type="submit"]');
+    const originalBtnText = submitBtn ? submitBtn.innerHTML : '';
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Submitting Enquiry...";
+    }
+
+    // Persist enquiry through backend POST /api/enquiries
+    try {
+      const apiBase = (window.CLOUD_CONFIG && window.CLOUD_CONFIG.apiUrl ? window.CLOUD_CONFIG.apiUrl : "").replace(/\/$/, "");
+      const res = await fetch(`${apiBase}/api/enquiries`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: lead.name,
+          phone: lead.phone,
+          service: lead.service,
+          message: lead.requirements,
+          source: "homepage-lead-form"
+        })
+      });
+      if (res.ok) {
+        const result = await res.json();
+        if (result && result.whatsappUrl) waUrl = result.whatsappUrl;
+      }
+    } catch (apiErr) {
+      console.warn("Backend enquiry sync skipped, using local backup & WhatsApp fallback:", apiErr.message);
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.innerHTML = originalBtnText;
+      }
+    }
 
     // Show Submission Feedback Modal
     const modal = document.getElementById("leadModalOverlay");
@@ -350,7 +384,7 @@ function initDynamicClientShowcase(clientsList) {
     return `
       <article class="showcase-client-card" data-index="${index}">
         <div class="showcase-card-cover">
-          <img src="${escapeHtml(coverSrc)}" alt="${escapeHtml(name)} Project Preview" loading="lazy" onerror="handleCoverError(this, '${escapeHtml(client.id)}')">
+          ${renderOptimizedPicture(coverSrc, `alt="${escapeHtml(name)} Project Preview" loading="lazy" decoding="async" onerror="handleCoverError(this, '${escapeHtml(client.id)}')"`)}
           <span class="showcase-featured-badge">★ Featured Project</span>
         </div>
         <div class="showcase-card-body">
@@ -713,7 +747,7 @@ function renderPortfolioGrid(container, list) {
 
     const coverHtml = coverSrc ? `
       <div class="project-cover-box">
-        <img src="${escapeHtml(coverSrc)}" alt="${escapeHtml(client.client_name)} Showcase" class="project-cover-img" loading="lazy" onerror="handleCoverError(this, '${escapeHtml(client.id)}')">
+        ${renderOptimizedPicture(coverSrc, `alt="${escapeHtml(client.client_name)} Showcase" class="project-cover-img" loading="lazy" decoding="async" onerror="handleCoverError(this, '${escapeHtml(client.id)}')"`)}
       </div>
     ` : `
       <div class="project-cover-box placeholder">
@@ -799,6 +833,14 @@ window.resetPortfolioFilter = function() {
   }
   filterAndRenderPortfolio();
 };
+
+function renderOptimizedPicture(src, attrString) {
+  const safeSrc = escapeHtml(src);
+  const webpReady = /^images\/(sk-relax-showcase|client-knotberry|hiramoti-showcase|mama-pedhewale|knotberry-studios)\.png$/i.test(src);
+  if (!webpReady) return `<img src="${safeSrc}" ${attrString}>`;
+  const webpSrc = escapeHtml(src.replace(/\.png$/i, '.webp'));
+  return `<picture><source srcset="${webpSrc}" type="image/webp"><img src="${safeSrc}" ${attrString}></picture>`;
+}
 
 function escapeHtml(str) {
   if (str === null || str === undefined) return '';

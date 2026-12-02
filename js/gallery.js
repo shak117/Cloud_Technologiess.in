@@ -4,7 +4,9 @@
 (function() {
   'use strict';
 
-  const API_BASE = (window.CLOUD_CONFIG && window.CLOUD_CONFIG.apiUrl) || 'http://localhost:5000';
+  const API_BASE = (window.CLOUD_CONFIG && typeof window.CLOUD_CONFIG.apiUrl === 'string')
+    ? window.CLOUD_CONFIG.apiUrl.replace(/\/$/, '')
+    : 'http://localhost:5000';
   const CACHE_KEY = 'cloudtech_gallery_cache';
 
   let items = [];
@@ -194,13 +196,10 @@
       return `
         <article class="gallery-card" data-index="${index}">
           <div class="gallery-card-media" onclick="galleryApp.openLightbox(${index})" title="Click to view full preview">
-            <img 
-              src="${imgSrc}" 
-              alt="${escapeHTML(item.project_title)}" 
-              class="gallery-card-img" 
-              loading="lazy"
-              onerror="if (window.handleCoverError) { window.handleCoverError(this, '${escapeHTML(item.id)}'); } else { this.src='images/sk-relax-showcase.png'; }"
-            >
+            ${/^images\/(sk-relax-showcase|client-knotberry|hiramoti-showcase|mama-pedhewale|knotberry-studios)\.png$/i.test(imgSrc)
+              ? `<picture><source srcset="${imgSrc.replace(/\.png$/i, '.webp')}" type="image/webp"><img src="${imgSrc}" alt="${escapeHTML(item.project_title)}" class="gallery-card-img" loading="lazy" decoding="async" onerror="if (window.handleCoverError) { window.handleCoverError(this, '${escapeHTML(item.id)}'); } else { this.src='images/sk-relax-showcase.png'; }"></picture>`
+              : `<img src="${imgSrc}" alt="${escapeHTML(item.project_title)}" class="gallery-card-img" loading="lazy" decoding="async" onerror="if (window.handleCoverError) { window.handleCoverError(this, '${escapeHTML(item.id)}'); } else { this.src='images/sk-relax-showcase.png'; }">`
+            }
             <div class="gallery-card-overlay">
               <span class="gallery-zoom-pill">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
