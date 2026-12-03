@@ -104,10 +104,57 @@ jobs:
             exit 1
           fi
 
-          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
-          chmod 644 ~/.ssh/known_hosts
+          python3 - <<'PY'
+          import base64, os, re, textwrap
+
+          def write_mode(path, content, mode):
+              fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+              with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+                  f.write(content)
+              os.chmod(path, mode)
+
+          key = os.environ.get('SSH_PRIVATE_KEY', '').lstrip('\ufeff').strip()
+          if (key.startswith('"') and key.endswith('"')) or (key.startswith("'") and key.endswith("'")):
+              key = key[1:-1].strip()
+          key = key.replace('\r\n', '\n').replace('\r', '\n')
+          if '\n' not in key and '\\n' in key:
+              key = key.replace('\\n', '\n')
+
+          if 'PRIVATE KEY' not in key:
+              try:
+                  decoded = base64.b64decode(re.sub(r'\s+', '', key), validate=True).decode('utf-8', errors='strict')
+                  if 'PRIVATE KEY' in decoded:
+                      key = decoded.replace('\r\n', '\n').replace('\r', '\n').strip()
+              except Exception:
+                  pass
+
+          m = re.match(r'^(-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----)\s+(.+?)\s+(-----END [A-Z0-9 ]+PRIVATE KEY-----)$', key, re.DOTALL)
+          if m and '\n' not in m.group(2).strip():
+              header, body, footer = m.group(1), re.sub(r'\s+', '', m.group(2)), m.group(3)
+              key = header + '\n' + '\n'.join(textwrap.wrap(body, 70)) + '\n' + footer
+          else:
+              lines = [line.strip() for line in key.splitlines() if line.strip()]
+              key = '\n'.join(lines)
+
+          if not key or 'PRIVATE KEY' not in key:
+              raise SystemExit('::error::SSH_PRIVATE_KEY does not contain a valid private key header.')
+
+          ssh_dir = os.path.expanduser('~/.ssh')
+          write_mode(os.path.join(ssh_dir, 'id_ed25519'), key + '\n', 0o600)
+
+          raw_kh = os.environ.get('SSH_KNOWN_HOSTS', '').lstrip('\ufeff').strip().replace('\r\n', '\n').replace('\r', '\n')
+          if '\n' not in raw_kh and '\\n' in raw_kh:
+              raw_kh = raw_kh.replace('\\n', '\n')
+          kh_lines = [line.strip() for line in raw_kh.splitlines() if line.strip()]
+          write_mode(os.path.join(ssh_dir, 'known_hosts'), '\n'.join(kh_lines) + '\n', 0o644)
+          PY
+
+          if ! ssh-keygen -y -P "" -f ~/.ssh/id_ed25519 >/dev/null 2>&1; then
+            echo "::error::SSH private key validation failed (ssh-keygen -y). Ensure secrets.VPS_SSH_KEY holds the full unencrypted OpenSSH private key."
+            rm -f ~/.ssh/id_ed25519
+            exit 1
+          fi
+          echo "SSH key and known_hosts configured & validated (lines: $(wc -l < ~/.ssh/id_ed25519), mode: $(stat -c '%a' ~/.ssh/id_ed25519))."
 
       - name: Capture Pre-Deployment Code Snapshot on VPS
         run: |
