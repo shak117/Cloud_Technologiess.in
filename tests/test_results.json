@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-11-17T16:00:33.952Z",
+  "timestamp": "2026-12-02T06:52:47.925Z",
   "total": 28,
   "passed": 28,
   "failed": 0,
@@ -98,7 +98,7 @@
     {
       "endpoint": "/api/admin/portfolio",
       "method": "POST",
-      "description": "Client creation creates persistent record with ID: client-qa-test-client-automation-834",
+      "description": "Client creation creates persistent record with ID: client-qa-test-client-automation-142",
       "status": "PASS",
       "details": ""
     },
@@ -110,14 +110,14 @@
       "details": ""
     },
     {
-      "endpoint": "/api/admin/portfolio/client-qa-test-client-automation-834",
+      "endpoint": "/api/admin/portfolio/client-qa-test-client-automation-142",
       "method": "PUT",
       "description": "Client update persists modified cover_image_url & description",
       "status": "PASS",
       "details": ""
     },
     {
-      "endpoint": "/api/admin/portfolio/client-qa-test-client-automation-834/status",
+      "endpoint": "/api/admin/portfolio/client-qa-test-client-automation-142/status",
       "method": "PATCH",
       "description": "Toggle status changes client from published to draft",
       "status": "PASS",
@@ -131,7 +131,7 @@
       "details": ""
     },
     {
-      "endpoint": "/api/admin/portfolio/client-qa-test-client-automation-834",
+      "endpoint": "/api/admin/portfolio/client-qa-test-client-automation-142",
       "method": "DELETE",
       "description": "Admin delete client cleans up database record & temporary files",
       "status": "PASS",
@@ -161,12 +161,12 @@
     {
       "endpoint": "/api/admin/gallery",
       "method": "POST",
-      "description": "Gallery creation creates item ID: gallery-qa-test-gallery-item-261",
+      "description": "Gallery creation creates item ID: gallery-qa-test-gallery-item-138",
       "status": "PASS",
       "details": ""
     },
     {
-      "endpoint": "/api/admin/gallery/gallery-qa-test-gallery-item-261",
+      "endpoint": "/api/admin/gallery/gallery-qa-test-gallery-item-138",
       "method": "DELETE",
       "description": "Admin delete gallery item removes record cleanly",
       "status": "PASS",

@@ -2,4 +2,4 @@ User-agent: *
 Allow: /
 Disallow: /admin.html
 
-Sitemap: https://cloudtechnologies.in/sitemap.xml
+Sitemap: https://cloudtechnologiess.in/sitemap.xml

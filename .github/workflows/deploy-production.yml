@@ -1,0 +1,161 @@
+name: Cloud Technologies Production CI/CD
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: cloudtech-production-deployment
+  cancel-in-progress: false
+
+env:
+  VPS_HOST: '189.72.178.238'
+  VPS_PORT: '22'
+  VPS_USER: cloudtech-deploy
+  TARGET_DIR: /var/www/cloudtechnologies
+  SITE_URL: https://cloudtechnologiess.in
+  PM2_APP_NAME: cloudtech-api
+
+jobs:
+  test-and-verify:
+    name: Automated Security, SEO & API Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af882 # v4.2.2
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install Server Dependencies
+        working-directory: server
+        run: npm ci
+
+      - name: Run Security, Data-Isolation & Persistence Tests
+        run: node tests/security_test_suite.js
+
+      - name: Run SEO, JS Syntax & Static Security Suite
+        run: node tests/seo_and_static_verify.js
+
+      - name: Run 28-Step API QA Suite (Isolated Ephemeral Server)
+        run: |
+          node -e '
+            const fs = require("fs"), os = require("os"), path = require("path"), http = require("http"), { spawn } = require("child_process");
+            const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cloudtech-ci-qa-"));
+            const u = "ci_qa_admin", p = "CiQaStrong!2026";
+            const srv = spawn(process.execPath, ["server/server.js"], {
+              cwd: process.cwd(),
+              env: { ...process.env, SKIP_DOTENV: "1", NODE_ENV: "production", PORT: "5059", DATA_DIR: path.join(tmp, "data"), UPLOADS_DIR: path.join(tmp, "uploads"), ADMIN_USER: u, ADMIN_PASS: p, LOGIN_RATE_MAX: "50", ENQUIRY_RATE_MAX: "50" },
+              stdio: ["ignore", "pipe", "pipe"]
+            });
+            (async () => {
+              for (let i = 0; i < 40; i++) {
+                const ok = await new Promise(r => http.get("http://127.0.0.1:5059/api/health", res => r(res.statusCode === 200)).on("error", () => r(false)));
+                if (ok) break;
+                await new Promise(r => setTimeout(r, 150));
+              }
+              const qa = spawn(process.execPath, ["tests/api_qa_suite.js"], {
+                cwd: process.cwd(),
+                env: { ...process.env, TEST_BASE_URL: "http://127.0.0.1:5059", TEST_ADMIN_USER: u, TEST_ADMIN_PASS: p },
+                stdio: "inherit"
+              });
+              const code = await new Promise(r => qa.once("exit", r));
+              srv.kill("SIGTERM");
+              await new Promise(r => srv.once("exit", r));
+              fs.rmSync(tmp, { recursive: true, force: true });
+              process.exit(code);
+            })();
+          '
+
+  deploy:
+    name: Deploy to Hostinger VPS (Manual Approval Gate)
+    needs: test-and-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: https://cloudtechnologiess.in
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af882 # v4.2.2
+
+      - name: Configure Pinned SSH Key & Known Hosts
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          if [ -z "$SSH_PRIVATE_KEY" ] || [ -z "$SSH_KNOWN_HOSTS" ]; then
+            echo "::error::VPS_SSH_KEY and VPS_SSH_KNOWN_HOSTS secrets must be set in GitHub Environment 'production'."
+            exit 1
+          fi
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Capture Pre-Deployment Code Snapshot on VPS
+        run: |
+          ssh -p "$VPS_PORT" -i ~/.ssh/id_ed25519 \
+            -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+            -o PreferredAuthentications=publickey -o PasswordAuthentication=no -o BatchMode=yes \
+            "$VPS_USER@$VPS_HOST" "sudo /usr/local/bin/cloudtech-deploy.sh --pre-backup"
+
+      - name: Synchronize Release Code via Rsync (Preserve Storage & Secrets)
+        run: |
+          rsync -avz --delete \
+            -e "ssh -p $VPS_PORT -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o PreferredAuthentications=publickey -o PasswordAuthentication=no -o BatchMode=yes" \
+            --exclude='/.git/' \
+            --exclude='/.github/' \
+            --exclude='/.env*' \
+            --exclude='/server/.env*' \
+            --exclude='/server/node_modules/' \
+            --exclude='/node_modules/' \
+            --exclude='/uploads/' \
+            --exclude='/.persistent-storage/' \
+            --exclude='/tests/' \
+            --exclude='/*.log' \
+            --filter='P /.env*' \
+            --filter='P /server/.env*' \
+            --filter='P /server/node_modules/***' \
+            ./ "$VPS_USER@$VPS_HOST:$TARGET_DIR/"
+
+      - name: Execute Restricted Root Deployment Helper
+        run: |
+          ssh -p "$VPS_PORT" -i ~/.ssh/id_ed25519 \
+            -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+            -o PreferredAuthentications=publickey -o PasswordAuthentication=no -o BatchMode=yes \
+            "$VPS_USER@$VPS_HOST" "sudo /usr/local/bin/cloudtech-deploy.sh"
+
+      - name: External HTTPS Public Health Check
+        run: |
+          sleep 4
+          STATUS_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$SITE_URL/api/health" || echo "000")
+          echo "Public /api/health status: HTTP $STATUS_CODE"
+          if [ "$STATUS_CODE" -ne 200 ]; then
+            echo "::error::Public health check failed with HTTP $STATUS_CODE"
+            exit 1
+          fi
+
+      - name: Non-Destructive Failure Diagnostics
+        if: failure()
+        run: |
+          ssh -p "$VPS_PORT" -i ~/.ssh/id_ed25519 \
+            -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+            -o PreferredAuthentications=publickey -o PasswordAuthentication=no -o BatchMode=yes \
+            "$VPS_USER@$VPS_HOST" "tail -n 35 /var/log/pm2/cloudtech-error.log 2>/dev/null || true" || true
