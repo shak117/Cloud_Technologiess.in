@@ -1,4 +1,4 @@
-// Cloud Technologies - Admin Portfolio & Gallery CMS Controller
+// Cloud Technologiess - Admin Portfolio & Gallery CMS Controller
 // Connects Admin Panel -> Backend API -> Database -> Live Website
 
 (function() {
@@ -248,7 +248,7 @@
           showDashboard();
           loadPortfolioData();
           loadGalleryData();
-          showToast('Authenticated successfully with Cloud Technologies CMS.');
+          showToast('Authenticated successfully with Cloud Technologiess CMS.');
         } else {
           const errMsg = result.error || 'Invalid administrator credentials. Please check your username and password.';
           showLoginError(errMsg);

@@ -1,4 +1,4 @@
-// Cloud Technologies - Bundled Gallery Fallback Dataset
+// Cloud Technologiess - Bundled Gallery Fallback Dataset
 // Automatically synchronized with backend database
 
 window.INITIAL_GALLERY_ITEMS = [
@@ -36,8 +36,8 @@ window.INITIAL_GALLERY_ITEMS = [
   },
   {
     "id": "gallery-billing-software",
-    "project_title": "Cloud Technologies FastPOS — Business Billing & GST Software",
-    "client_name": "Cloud Technologies",
+    "project_title": "Cloud Technologiess FastPOS — Business Billing & GST Software",
+    "client_name": "Cloud Technologiess",
     "client_id": "client-cloudtech",
     "image_url": "images/billing-software-preview.png",
     "category": "Software & Applications",

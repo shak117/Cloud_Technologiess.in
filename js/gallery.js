@@ -1,4 +1,4 @@
-// Cloud Technologies - Public Creative Gallery Controller
+// Cloud Technologiess - Public Creative Gallery Controller
 // Connects to Backend API (/api/gallery) with fallback to bundled static data
 
 (function() {
@@ -382,7 +382,7 @@
     }
 
     if (el.lightboxDesc) {
-      el.lightboxDesc.textContent = item.short_description || 'Custom digital solution engineered by Cloud Technologies.';
+      el.lightboxDesc.textContent = item.short_description || 'Custom digital solution engineered by Cloud Technologiess.';
     }
 
     if (el.lightboxCounter) {

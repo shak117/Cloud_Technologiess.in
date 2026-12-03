@@ -1,4 +1,4 @@
-// Cloud Technologies - Bundled Portfolio Fallback Dataset
+// Cloud Technologiess - Bundled Portfolio Fallback Dataset
 // Automatically synchronized with backend database
 
 window.INITIAL_PORTFOLIO_CLIENTS = [
