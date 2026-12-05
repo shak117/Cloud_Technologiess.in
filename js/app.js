@@ -1,5 +1,5 @@
 /**
- * Cloud Technologies — Core Application & Live CMS Portfolio Controller
+ * Cloud Technologiess — Core Application & Live CMS Portfolio Controller
  * Founder: Shashank Pawar | Satara, Maharashtra
  * Direct WhatsApp: +91 8830464841
  */
@@ -166,7 +166,7 @@ function initLeadForm() {
     }
 
     // Fallback WhatsApp URL in case backend is temporarily unavailable
-    const waMessage = `Hello Cloud Technologies,\n\nI would like to discuss a project.\n\nName: ${lead.name}\nMobile: ${lead.phone}\nService: ${lead.service}\nRequirements: ${lead.requirements}\n\nPlease contact me regarding this enquiry.`;
+    const waMessage = `Hello Cloud Technologiess,\n\nI would like to discuss a project.\n\nName: ${lead.name}\nMobile: ${lead.phone}\nService: ${lead.service}\nRequirements: ${lead.requirements}\n\nPlease contact me regarding this enquiry.`;
     let waUrl = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(waMessage)}`;
 
     const submitBtn = form.querySelector('button[type="submit"]');
@@ -378,7 +378,7 @@ function initDynamicClientShowcase(clientsList) {
     }
     const servicesHtml = services.slice(0, 3).map(s => `<span class="showcase-service-tag">${escapeHtml(s)}</span>`).join('');
 
-    const waText = encodeURIComponent(`Hello Cloud Technologies, I saw your work for ${name} in your featured client showcase and want to discuss a similar project.`);
+    const waText = encodeURIComponent(`Hello Cloud Technologiess, I saw your work for ${name} in your featured client showcase and want to discuss a similar project.`);
     const waUrl = `https://wa.me/${WHATSAPP_NUMBER}?text=${waText}`;
 
     return `
@@ -774,7 +774,7 @@ function renderPortfolioGrid(container, list) {
     ).join("");
 
     // Build prefilled WhatsApp message for this specific client project
-    const waText = encodeURIComponent(`Hello Cloud Technologies, I saw your work for ${client.client_name} and would like to discuss a similar project for my business.`);
+    const waText = encodeURIComponent(`Hello Cloud Technologiess, I saw your work for ${client.client_name} and would like to discuss a similar project for my business.`);
     const waUrl = `https://wa.me/${WHATSAPP_NUMBER}?text=${waText}`;
 
     // Website link button if URL provided

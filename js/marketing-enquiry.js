@@ -1,5 +1,5 @@
 /**
- * Cloud Technologies — High-Ticket Digital Marketing Enquiry Controller
+ * Cloud Technologiess — High-Ticket Digital Marketing Enquiry Controller
  * Connects #marketingForm on digital-marketing-enquiry.html to POST /api/enquiries
  * and presents the WhatsApp confirmation modal (#mktSuccessModal).
  */
@@ -93,7 +93,7 @@
       ].filter(Boolean).join(' | ');
 
       let waUrl = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(
-        `Hello Cloud Technologies, I submitted a Digital Marketing Enquiry.\nName: ${name}\nBrand: ${brand}\nPhone: ${cleanPhone}\nCategory: ${category}\n${compiledDetails}`
+        `Hello Cloud Technologiess, I submitted a Digital Marketing Enquiry.\nName: ${name}\nBrand: ${brand}\nPhone: ${cleanPhone}\nCategory: ${category}\n${compiledDetails}`
       )}`;
 
       const submitBtn = document.getElementById('submitMktBtn');

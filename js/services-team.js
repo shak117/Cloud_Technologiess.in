@@ -1,5 +1,5 @@
 /**
- * Cloud Technologies — Subpage Modals, Consultation & Demo Lead Forms
+ * Cloud Technologiess — Subpage Modals, Consultation & Demo Lead Forms
  * Handles Consultation Modal, Demo Website Modal, and mobile drawer controls
  * on services.html and team.html, persisting enquiries via POST /api/enquiries.
  */
@@ -182,7 +182,7 @@
           return showInlineBanner(consultForm, 'consultStatusBanner', 'Please enter a valid 10-digit WhatsApp/phone number.', true, null);
         }
 
-        const fallbackWaText = `Hello Cloud Technologies, I would like a consultation.\nName: ${name}\nPhone: ${phoneRaw.slice(-10)}\nService: ${service}${notes ? `\nNotes: ${notes}` : ''}`;
+        const fallbackWaText = `Hello Cloud Technologiess, I would like a consultation.\nName: ${name}\nPhone: ${phoneRaw.slice(-10)}\nService: ${service}${notes ? `\nNotes: ${notes}` : ''}`;
         await submitEnquiryPayload({
           form: consultForm,
           statusTarget: 'consultStatusBanner',
@@ -221,7 +221,7 @@
           notes ? `Notes: ${notes}` : ''
         ].filter(Boolean).join(' | ');
 
-        const fallbackWaText = `Hello Cloud Technologies, I would like to book a free demo website.\nName: ${name}\nPhone: ${phoneRaw.slice(-10)}\nIndustry: ${industry}${compiledMessage ? `\n${compiledMessage}` : ''}`;
+        const fallbackWaText = `Hello Cloud Technologiess, I would like to book a free demo website.\nName: ${name}\nPhone: ${phoneRaw.slice(-10)}\nIndustry: ${industry}${compiledMessage ? `\n${compiledMessage}` : ''}`;
         await submitEnquiryPayload({
           form: demoForm,
           statusTarget: 'demoStatusBanner',

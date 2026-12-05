@@ -32,7 +32,7 @@ async function runLoginVerification() {
   assert.strictEqual(overlayVisible, true, 'Login overlay must be visible on initial load');
 
   const headingText = await page.textContent('.login-title');
-  assert.strictEqual(headingText.trim(), 'Cloud Technologies', 'Heading must be Cloud Technologies');
+  assert.strictEqual(headingText.trim(), 'Cloud Technologiess', 'Heading must be Cloud Technologiess');
 
   const subtitleText = await page.textContent('.login-subtitle');
   assert.strictEqual(subtitleText.trim(), 'Portfolio CMS & Admin Security Portal', 'Subtitle must match');

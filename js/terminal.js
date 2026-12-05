@@ -1,4 +1,4 @@
-// Cloud Technologies - Interactive Developer CLI Terminal
+// Cloud Technologiess - Interactive Developer CLI Terminal
 // Provides an authentic cloud infrastructure terminal experience
 
 class CloudTerminal {
@@ -69,7 +69,7 @@ class CloudTerminal {
 
   printWelcome() {
     const welcomeHtml = `
-<div class="term-line term-accent">⚡ CLOUD TECHNOLOGIES EDGE CLI [v4.18.2-cloud]</div>
+<div class="term-line term-accent">⚡ CLOUD TECHNOLOGIESS EDGE CLI [v4.18.2-cloud]</div>
 <div class="term-line text-muted">Tier-III Datacenter Cluster | Connected via Secure TLS 1.3</div>
 <div class="term-line text-muted">Type <span class="term-highlight">'help'</span> or click the quick pills above to inspect infrastructure.</div>
 <div class="term-divider"></div>
@@ -134,7 +134,7 @@ class CloudTerminal {
   cmdPlans() {
     let html = `
 <div class="term-block">
-  <div class="term-line term-header">☁️ CLOUD TECHNOLOGIES - 6-TIER HOSTING CATALOG (ANNUAL)</div>
+  <div class="term-line term-header">☁️ CLOUD TECHNOLOGIESS - 6-TIER HOSTING CATALOG (ANNUAL)</div>
   <table class="term-table term-plans-table">
     <thead>
       <tr>
@@ -280,7 +280,7 @@ class CloudTerminal {
 
   cmdPing() {
     this.isExecuting = true;
-    this.appendOutput(`<div class="term-line text-cyan">Initiating ICMP handshake with Cloud Technologies Tier-III Edge Mesh...</div>`);
+    this.appendOutput(`<div class="term-line text-cyan">Initiating ICMP handshake with Cloud Technologiess Tier-III Edge Mesh...</div>`);
 
     const nodes = [
       { name: "DEL-EDGE-01 (Delhi Tier-III)", ip: "103.24.182.11" },
@@ -311,7 +311,7 @@ class CloudTerminal {
   cmdStatus() {
     const statusHtml = `
 <div class="term-block">
-  <div class="term-line term-header">⚙️ CLOUD TECHNOLOGIES INFRASTRUCTURE TELEMETRY</div>
+  <div class="term-line term-header">⚙️ CLOUD TECHNOLOGIESS INFRASTRUCTURE TELEMETRY</div>
   <div class="term-line"><span class="term-key">Data Center Class:</span> <span class="term-success">Tier-III Verified Facility</span></div>
   <div class="term-line"><span class="term-key">Uptime SLA:</span> <span class="term-success">99.98% (Past 365 Days)</span></div>
   <div class="term-line"><span class="term-key">NVMe Storage Array:</span> <span class="term-success">HEALTHY (420,000 IOPS Available)</span></div>
@@ -354,7 +354,7 @@ content-type: application/json; charset=utf-8
 cache-control: public, max-age=3600
 
 {
-  "provider": "Cloud Technologies",
+  "provider": "Cloud Technologiess",
   "infrastructure": "Tier-III Cloud",
   "uptime_sla": "99.9%",
   "plans_count": 6,
@@ -369,7 +369,7 @@ cache-control: public, max-age=3600
   }
 
   cmdWhoami() {
-    this.appendOutput(`<div class="term-line">visitor@cloudtechnologies.in (Role: Prospective Cloud Client / Engineer)</div>`);
+    this.appendOutput(`<div class="term-line">visitor@cloudtechnologiess.in (Role: Prospective Cloud Client / Engineer)</div>`);
   }
 
   cmdClear() {

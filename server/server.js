@@ -527,7 +527,7 @@ function syncGalleryToPortfolio(galleryItem) {
     if (galleryItem.client_logo) match.logo_url = galleryItem.client_logo;
     match.updated_at = new Date().toISOString();
     writePortfolioData(portfolio);
-  } else if (galleryItem.client_name && galleryItem.client_name !== 'Cloud Technologies') {
+  } else if (galleryItem.client_name && galleryItem.client_name !== 'Cloud Technologies' && galleryItem.client_name !== 'Cloud Technologiess') {
     const slug = (galleryItem.client_name || 'client').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
     const newClient = {
       id: galleryItem.client_id || `client-${slug}-${Date.now()}`,
@@ -576,7 +576,7 @@ function syncPortfolioToGallery(portfolioClient) {
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
-    service: 'Cloud Technologies Portfolio & CMS API',
+    service: 'Cloud Technologiess Portfolio & CMS API',
     version: '2.0.0',
     timestamp: new Date().toISOString(),
     uptime: Math.floor(process.uptime()),
@@ -1157,7 +1157,7 @@ app.get('/api/products', (req, res) => {
   const productsList = [
     {
       id: 'prod-fastpos',
-      name: 'Cloud Technologies FastPOS',
+      name: 'Cloud Technologiess FastPOS',
       tagline: 'Business Billing & GST Software',
       category: 'GST Billing & POS',
       status: 'Production Ready',
@@ -1232,7 +1232,7 @@ app.post('/api/enquiries', enquiryLimiter, async (req, res) => {
     const waDetails = newEnquiry.message
       ? `\nService: ${newEnquiry.service}\nDetails: ${newEnquiry.message}`
       : `\nService: ${newEnquiry.service}`;
-    const waText = encodeURIComponent(`Hello Cloud Technologies, my name is ${newEnquiry.name} (${newEnquiry.phone}).${waDetails}`);
+    const waText = encodeURIComponent(`Hello Cloud Technologiess, my name is ${newEnquiry.name} (${newEnquiry.phone}).${waDetails}`);
     const waUrl = `https://wa.me/918830464841?text=${waText}`;
 
     res.status(201).json({

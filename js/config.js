@@ -1,4 +1,4 @@
-// Cloud Technologies - Client API Configuration
+// Cloud Technologiess - Client API Configuration
 // This enables automatic switching between local development, deployed Render API, and GitHub Pages.
 
 (function() {
@@ -13,7 +13,7 @@
     // Use same-origin by default when served by Express (dev/prod); fallback to :5000 for file:// or static dev servers
     apiUrl: (isLocalFile || isSeparateDevPort) ? 'http://localhost:5000' : (PRODUCTION_API_URL || ''),
     brand: {
-      name: 'Cloud Technologies',
+      name: 'Cloud Technologiess',
       tagline: 'Building Digital Solutions That Help Businesses Grow',
       phone: '+91 8830464841',
       whatsapp: '8830464841',
